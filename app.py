@@ -269,6 +269,28 @@ body, .gradio-container, .gradio-container * { font-family: 'JetBrains Mono', mo
 # Helpers
 # ---------------------------------------------------------------------------
 
+# region agent log
+DEBUG_LOG_PATH = ROOT / "debug-ea416e.log"
+DEBUG_SESSION_ID = "ea416e"
+
+
+def _debug_log(run_id: str, hypothesis_id: str, location: str, message: str, data: dict) -> None:
+    try:
+        payload = {
+            "sessionId": DEBUG_SESSION_ID,
+            "runId": run_id,
+            "hypothesisId": hypothesis_id,
+            "location": location,
+            "message": message,
+            "data": data,
+            "timestamp": int(time.time() * 1000),
+        }
+        with DEBUG_LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, default=str) + "\n")
+    except Exception:
+        pass
+# endregion
+
 
 def _ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
@@ -652,8 +674,38 @@ def _initial_bus_commands(threats: list[dict]) -> list[dict]:
 
 
 def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
+    # region agent log
+    _debug_log(
+        "pre-audit",
+        "H1,H3",
+        "app.py:handle_launch.entry",
+        "Launch handler entered",
+        {
+            "threat_label": threat_label,
+            "target_label": target_label,
+            "speed_mult": speed_mult,
+            "swarm_mode": swarm_mode,
+            "history_len": len(history or []),
+        },
+    )
+    # endregion
     threats = _build_threats_for_launch(threat_label, target_label, float(speed_mult or 1.0), bool(swarm_mode))
     threats_by_id = {t["id"]: t for t in threats}
+    # region agent log
+    _debug_log(
+        "pre-audit",
+        "H1,H2",
+        "app.py:handle_launch.threats_built",
+        "Threats enriched",
+        {
+            "count": len(threats),
+            "first_keys": sorted(threats[0].keys()) if threats else [],
+            "first_id": threats[0].get("id") if threats else None,
+            "first_class": threats[0].get("threat_class") if threats else None,
+            "first_target": threats[0].get("target_name") if threats else None,
+        },
+    )
+    # endregion
 
     # Initial UI state
     detected = len(threats)
@@ -683,6 +735,23 @@ def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
 
     # Build map (with threats, no intercepts yet)
     map_html = _iframe(build_pakistan_map(threats=threats, inventory=inventory), height=540, elem_id="aegis-map-frame")
+    # region agent log
+    try:
+        bus_obj = json.loads(bus)
+    except Exception:
+        bus_obj = {}
+    _debug_log(
+        "pre-audit",
+        "H2,H4",
+        "app.py:handle_launch.initial_artifacts",
+        "Initial map and bus payload built",
+        {
+            "map_html_len": len(map_html),
+            "bus_command_count": len(bus_obj.get("commands", [])),
+            "bus_actions": [c.get("action") for c in bus_obj.get("commands", [])],
+        },
+    )
+    # endregion
 
     # Update history
     new_history = list(history or [])
@@ -705,6 +774,24 @@ def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
     intercept_records: list[dict] = []
 
     for node, partial in _run_pipeline_sync(threats):
+        # region agent log
+        _debug_log(
+            "pre-audit",
+            "H2,H5",
+            "app.py:handle_launch.pipeline_update",
+            "Pipeline yielded node update",
+            {
+                "node": node,
+                "partial_keys": sorted((partial or {}).keys()),
+                "assignment_count": len(((partial or {}).get("engagement_plan") or {}).get("assignments", []))
+                if node == "tactical_commander" else None,
+                "intercept_count": len((partial or {}).get("intercept_results", []))
+                if node == "intercept_executor" else None,
+                "report_keys": sorted(((partial or {}).get("final_report") or {}).keys())
+                if node == "battle_assessor" else None,
+            },
+        )
+        # endregion
         feed_html = _agent_card_html(node, partial, threats_by_id) + feed_html
 
         if node == "intercept_executor":
@@ -769,6 +856,22 @@ def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
         "detected": detected, "neutralized": neutralized,
         "leaked": leaked, "cost": total_cost, "inventory": inventory,
     })
+    # region agent log
+    _debug_log(
+        "pre-audit",
+        "H3,H5",
+        "app.py:handle_launch.final",
+        "Launch handler completed",
+        {
+            "detected": detected,
+            "neutralized": neutralized,
+            "leaked": leaked,
+            "total_cost": total_cost,
+            "intercept_records": len(intercept_records),
+            "inventory": inventory,
+        },
+    )
+    # endregion
     yield (
         feed_html, map_html, bus, nav, status_bar,
         render_arsenal(inventory), render_threat_history(new_history),
