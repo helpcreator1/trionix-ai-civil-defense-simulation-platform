@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Missile 3D</title>
+    <style> body { margin: 0; background-color: #000; overflow: hidden; } </style>
+</head>
+<body>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+    <script>
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x000000);
+        
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(50, 30, 50);
+        camera.lookAt(0, 0, 0);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        const groundGeometry = new THREE.PlaneGeometry(200, 200);
+        const groundMaterial = new THREE.MeshBasicMaterial({ color: 0x003300, side: THREE.DoubleSide });
+        const ground = new THREE.Mesh(groundGeometry, groundMaterial);
+        ground.rotation.x = -Math.PI / 2;
+        scene.add(ground);
+
+        const gridHelper = new THREE.GridHelper(200, 20, 0x00ff41, 0x004400);
+        scene.add(gridHelper);
+
+        const projectiles = [];
+        const particles = [];
+
+        function launchTrajectory(startPos, endPos, type) {
+            const material = new THREE.MeshBasicMaterial({ color: type === "threat" ? 0xff0000 : 0x0000ff });
+            const geometry = new THREE.SphereGeometry(1, 8, 8);
+            const mesh = new THREE.Mesh(geometry, material);
+            mesh.position.set(startPos[0], startPos[1], startPos[2]);
+            scene.add(mesh);
+
+            // Trail
+            const trailGeometry = new THREE.BufferGeometry();
+            const trailMaterial = new THREE.LineBasicMaterial({ color: type === "threat" ? 0xff0000 : 0x0000ff, transparent: true, opacity: 0.5 });
+            const trail = new THREE.Line(trailGeometry, trailMaterial);
+            scene.add(trail);
+
+            projectiles.push({
+                mesh,
+                trail,
+                trailPositions: [],
+                start: new THREE.Vector3(...startPos),
+                end: new THREE.Vector3(...endPos),
+                progress: 0,
+                type
+            });
+        }
+
+        function createExplosion(position) {
+            for (let i = 0; i < 50; i++) {
+                const geometry = new THREE.BoxGeometry(0.5, 0.5, 0.5);
+                const material = new THREE.MeshBasicMaterial({ color: 0xff8800 });
+                const particle = new THREE.Mesh(geometry, material);
+                particle.position.copy(position);
+                
+                const velocity = new THREE.Vector3(
+                    (Math.random() - 0.5) * 2,
+                    (Math.random() - 0.5) * 2,
+                    (Math.random() - 0.5) * 2
+                );
+                
+                scene.add(particle);
+                particles.push({ mesh: particle, velocity, life: 1.0 });
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // Update projectiles
+            for (let i = projectiles.length - 1; i >= 0; i--) {
+                const p = projectiles[i];
+                p.progress += 0.01;
+                
+                if (p.progress >= 1) {
+                    scene.remove(p.mesh);
+                    scene.remove(p.trail);
+                    if (p.type === "interceptor" || p.type === "threat") {
+                        createExplosion(p.end);
+                    }
+                    projectiles.splice(i, 1);
+                    continue;
+                }
+
+                // Parabolic trajectory
+                const currentPos = new THREE.Vector3().lerpVectors(p.start, p.end, p.progress);
+                const height = Math.sin(p.progress * Math.PI) * 20; // Arc height
+                currentPos.y += height;
+
+                p.mesh.position.copy(currentPos);
+                
+                p.trailPositions.push(currentPos.x, currentPos.y, currentPos.z);
+                if (p.trailPositions.length > 90) p.trailPositions.splice(0, 3); // Max 30 segments
+                
+                p.trail.geometry.setAttribute('position', new THREE.Float32BufferAttribute(p.trailPositions, 3));
+            }
+
+            // Update particles
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                p.life -= 0.02;
+                if (p.life <= 0) {
+                    scene.remove(p.mesh);
+                    particles.splice(i, 1);
+                    continue;
+                }
+                p.mesh.position.add(p.velocity);
+                p.mesh.material.opacity = p.life;
+                p.mesh.material.transparent = true;
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        animate();
+    </script>
+</body>
+</html>

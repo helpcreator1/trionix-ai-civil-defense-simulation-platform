@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Dashboard</title>
+    <style>
+        body { background-color: #0a0a0a; color: #00ff41; font-family: 'Courier New', Courier, monospace; margin: 0; padding: 20px; }
+        h1 { text-align: center; text-transform: uppercase; letter-spacing: 2px; border-bottom: 2px solid #00ff41; padding-bottom: 10px; }
+        .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; margin-top: 20px; }
+        .card { border: 1px solid #00ff41; padding: 20px; background-color: rgba(0, 255, 65, 0.05); text-align: center; box-shadow: 0 0 10px rgba(0,255,65,0.2); }
+        .card h2 { font-size: 1.2em; margin-top: 0; color: #aaa; }
+        .card .value { font-size: 2.5em; font-weight: bold; margin-top: 10px; }
+        .inventory { grid-column: span 4; border: 1px solid #00ff41; padding: 20px; background-color: rgba(0, 255, 65, 0.05); }
+        .inventory-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; text-align: center; }
+        .inv-item { border: 1px dashed #00ff41; padding: 10px; }
+        .inv-item .name { font-size: 0.9em; text-transform: uppercase; }
+        .inv-item .count { font-size: 1.5em; font-weight: bold; margin-top: 5px; }
+    </style>
+</head>
+<body>
+    <h1>AI Aegis Command Center</h1>
+    <div class="grid">
+        <div class="card">
+            <h2>Threats Detected</h2>
+            <div class="value" id="threats-detected">0</div>
+        </div>
+        <div class="card">
+            <h2>Threats Neutralized</h2>
+            <div class="value" id="threats-neutralized">0</div>
+        </div>
+        <div class="card">
+            <h2>Cost Spent ($)</h2>
+            <div class="value" id="cost-spent">0</div>
+        </div>
+        <div class="card">
+            <h2>Active Status</h2>
+            <div class="value" id="active-status">ONLINE</div>
+        </div>
+        <div class="inventory">
+            <h2>Weapon Inventory</h2>
+            <div class="inventory-grid" id="inventory-grid">
+                <!-- Populated by JS -->
+            </div>
+        </div>
+    </div>
+    <script>
+        function updateStats(data) {
+            document.getElementById('threats-detected').textContent = data.threatsDetected || 0;
+            document.getElementById('threats-neutralized').textContent = data.threatsNeutralized || 0;
+            document.getElementById('cost-spent').textContent = (data.costSpent || 0).toLocaleString();
+            
+            const invGrid = document.getElementById('inventory-grid');
+            if (data.inventory) {
+                invGrid.innerHTML = '';
+                for (const [weapon, count] of Object.entries(data.inventory)) {
+                    const item = document.createElement('div');
+                    item.className = 'inv-item';
+                    item.innerHTML = `<div class="name">${weapon.replace('_', ' ')}</div><div class="count">${count}</div>`;
+                    invGrid.appendChild(item);
+                }
+            }
+        }
+    </script>
+</body>
+</html>
