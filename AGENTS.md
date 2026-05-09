@@ -51,7 +51,7 @@ File: src/ui/templates/radar.html
 Spec: Rotating green CSS sweep, blip dots for threats, dark theme
 
 ### CLAUDE CODE — Building threat generator + pipeline
-Status: Not started
+Status: In progress (core engine built)
 File: src/core/threat_generator.py and src/core/pipeline.py
 Spec: 10 threat types, LangGraph parallel pipeline
 
@@ -62,6 +62,7 @@ Spec: Each agent uses GPT-4o, returns valid JSON
 
 ## PROGRESS LOG
 (Each AI appends here when finishing a task)
+- 2026-05-09: CLAUDE CODE - Built complete folder structure, initialized core simulation engine files (`config.py`, `threat_generator.py`, `defense_systems.py`, `weather.py`, `app.py`, `requirements.txt`, `.env.example`). Verified no import errors.
 
 ## BLOCKERS
 (List any cross-zone dependencies here)
