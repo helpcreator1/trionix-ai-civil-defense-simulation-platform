@@ -339,6 +339,114 @@ body, .gradio-container, .gradio-container * { font-family: 'JetBrains Mono', mo
 .aegis-threat-banner.idle .label { color: var(--aegis-dim); }
 """
 
+# Gradio 6+ renders gr.HTML in an isolated subtree: global ``css=`` does not apply.
+# Scoped templates below keep agent cards / defense text readable (fixes "blank" feed).
+FEED_SCOPED_CSS = """
+@keyframes aegis-feed-fade-in {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.aegis-feed-root {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  color: #e4e9f0;
+  font-size: 11px;
+  line-height: 1.4;
+  min-height: 300px;
+}
+.agent-card {
+  background: rgba(19,24,32,0.85);
+  border-left: 3px solid #00d4ff;
+  padding: 8px 10px;
+  margin: 6px 0;
+  border-radius: 4px;
+  animation: aegis-feed-fade-in 0.3s ease-out;
+}
+.agent-card .head { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; }
+.agent-card .badge {
+  font-family: 'Orbitron', ui-sans-serif, sans-serif;
+  font-size: 10px;
+  letter-spacing: 1px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(0,0,0,0.4);
+}
+.agent-card .ts { color: #6b7280; font-size: 10px; margin-left: auto; }
+.agent-card .body { color: #e4e9f0; font-size: 11px; }
+.agent-card .body .k { color: #6b7280; }
+.agent-card .body .v { color: #e4e9f0; }
+"""
+
+DEFENSE_STATUS_SCOPED_CSS = """
+@keyframes aegis-ds-blink { 50% { opacity: 0.45; } }
+@keyframes aegis-ds-fade-in {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.aegis-ds-root {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.aegis-defense-status {
+  color: #00d4ff;
+  white-space: pre-wrap;
+}
+.aegis-defense-status .step { color: #00d4ff; animation: aegis-ds-blink 0.8s infinite; }
+.aegis-defense-status .done { color: #00ff41; }
+.defense-result {
+  background: rgba(0,255,65,0.05);
+  border: 1px solid #00ff41;
+  box-shadow: 0 0 20px rgba(0,255,65,0.25);
+  padding: 16px;
+  border-radius: 8px;
+  color: #e4e9f0;
+  font-size: 12px;
+}
+.defense-result h3 {
+  color: #00ff41;
+  font-family: 'Orbitron', ui-sans-serif, sans-serif;
+  letter-spacing: 2px;
+  margin: 0 0 10px 0;
+  font-size: 14px;
+}
+.defense-result table { width: 100%; border-collapse: collapse; }
+.defense-result td { padding: 6px 8px; border-bottom: 1px solid #1f2937; vertical-align: top; }
+.defense-result td:first-child { color: #6b7280; width: 45%; }
+.defense-result td:last-child { color: #e4e9f0; }
+.defense-result .ok { color: #00ff41; font-weight: 700; }
+.defense-result .alt { color: #ffb800; }
+.aegis-missile-intercepted {
+  font-family: 'Orbitron', ui-sans-serif, sans-serif;
+  letter-spacing: 2px;
+  font-size: 14px;
+  font-weight: 800;
+  color: #00ff41;
+  text-shadow: 0 0 14px rgba(0,255,65,0.7);
+  border: 1px solid #00ff41;
+  border-radius: 4px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: rgba(0,40,20,0.45);
+  animation: aegis-ds-fade-in 0.5s ease-out;
+}
+.aegis-threat-banner {
+  background: rgba(255,0,51,0.08);
+  border: 1px solid rgba(255,0,51,0.5);
+  padding: 10px 12px;
+  border-radius: 6px;
+  color: #e4e9f0;
+  font-size: 11px;
+  margin-bottom: 10px;
+}
+.aegis-threat-banner .label { color: #ff0033; font-weight: 700; letter-spacing: 1px; }
+.aegis-threat-banner.idle {
+  background: rgba(107,114,128,0.08);
+  border-color: #1f2937;
+}
+.aegis-threat-banner.idle .label { color: #6b7280; }
+"""
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -1108,6 +1216,7 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
         bus = _bus_payload(frame_cmds)
         inventory = get_inventory()
         status_bar = render_status_bar(_session_status_payload(base, 0, 0, 0, inventory))
+        time.sleep(0.04)  # Let streamed gr.HTML updates flush between LangGraph nodes
         yield (
             feed_html, map_html, bus, nav, status_bar,
             render_arsenal(inventory), render_threat_history(new_history),
@@ -1349,6 +1458,7 @@ def handle_launch(
         bus = _bus_payload(pending_cmds)
         inventory = get_inventory()
         status_bar = render_status_bar(_session_status_payload(base, 0, 0, 0, inventory))
+        time.sleep(0.04)
 
         yield (
             feed_html, map_html, bus, nav, status_bar,
@@ -1497,6 +1607,7 @@ def handle_commit_intercept(pending_raw, session_stats, feed_accum):
         status_bar = render_status_bar(
             _session_status_payload(base, wave_n, wave_l, wave_c, inv),
         )
+        time.sleep(0.04)
         yield (
             feed_html,
             map_html,
@@ -1737,7 +1848,13 @@ def build_app() -> gr.Blocks:
 
                     with gr.TabItem("DEFENSE MODE"):
                         gr.HTML('<h3>RECOMMEND OPTIMAL COUNTER-STRIKE</h3>')
-                        defense_banner = gr.HTML(value=render_active_threat_banner(None))
+                        defense_banner = gr.HTML(
+                            value=render_active_threat_banner(None),
+                            html_template='<div class="aegis-ds-root">${value}</div>',
+                            css_template=DEFENSE_STATUS_SCOPED_CSS,
+                            js_on_load=None,
+                            apply_default_css=False,
+                        )
                         defend_btn = gr.Button("ANALYZE & DEFEND",
                                                elem_classes=["aegis-launch-btn"])
                         commit_intercept_btn = gr.Button(
@@ -1753,6 +1870,11 @@ def build_app() -> gr.Blocks:
                         defense_status = gr.HTML(
                             value=_defense_steps_html(["Standby — awaiting active threat."], None),
                             elem_id="aegis-defense-status",
+                            html_template='<div class="aegis-ds-root">${value}</div>',
+                            css_template=DEFENSE_STATUS_SCOPED_CSS,
+                            js_on_load=None,
+                            apply_default_css=False,
+                            min_height=140,
                         )
 
                     with gr.TabItem("Tactical Map"):
@@ -1813,7 +1935,17 @@ def build_app() -> gr.Blocks:
                     '<div style="font-size:10px;color:#6b7280;margin:0 0 8px 0;">'
                     "Feed persists across launches — click START NOW to clear.</div>"
                 )
-                feed_html = gr.HTML(value="", elem_id="aegis-agent-feed")
+                feed_html = gr.HTML(
+                    value="",
+                    elem_id="aegis-agent-feed",
+                    html_template='<div class="aegis-feed-root">${value}</div>',
+                    css_template=FEED_SCOPED_CSS,
+                    js_on_load=None,
+                    apply_default_css=False,
+                    autoscroll=True,
+                    max_height=520,
+                    min_height=320,
+                )
 
         # ---- Bottom status bar ----
         status_bar_html = gr.HTML(

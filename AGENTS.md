@@ -72,6 +72,7 @@ Spec: Each agent uses GPT-4o, returns valid JSON
 
 - 2026-05-09: [CLAUDE CODE] Persistent session status bar: cumulative detected / neutralized / leaked / cost in `gr.State` (survives Reset + START NOW; clears on page reload); success rate = neutralized ÷ (neutralized + leaked); readiness still live from ammo inventory.
 - 2026-05-09: [CLAUDE CODE] Manual intercept commit: `pending_intercept_state` stores threats + plan + weather after ATTACK/SWARM (pipeline `defer_intercept`); Gradio wires **LAUNCH INTERCEPTOR** / **STAND DOWN** to `handle_commit_intercept` / `handle_stand_down` (bus + session tallies only then); **ANALYZE & DEFEND** takes pending for stored plan; `handle_reset` clears banner + pending; integration tests expect NEUTRALIZED 0 after launch, ≥1 after commit.
+- 2026-05-09: [CLAUDE CODE] Gradio 6 **Live Transmission** fix: scoped `css_template` + wrapper on `gr.HTML` feed (global CSS does not pierce isolated HTML); `autoscroll` + `max_height` on feed; same scoping for defense banner/status; short sleeps between streamed pipeline yields so cards flush incrementally.
 
 ## BLOCKERS
 (List any cross-zone dependencies here)
