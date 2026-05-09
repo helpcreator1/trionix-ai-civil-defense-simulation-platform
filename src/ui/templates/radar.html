@@ -1,54 +1,444 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <title>Radar</title>
-    <style>
-        body { background-color: #0a0a0a; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; overflow: hidden; }
-        .radar-container { position: relative; width: 400px; height: 400px; border-radius: 50%; border: 2px solid #00ff41; background: radial-gradient(circle, rgba(0,255,65,0.1) 0%, rgba(0,0,0,0) 100%); box-shadow: 0 0 15px rgba(0,255,65,0.5); overflow: hidden; }
-        .circle { position: absolute; border: 1px solid rgba(0, 255, 65, 0.4); border-radius: 50%; top: 50%; left: 50%; transform: translate(-50%, -50%); box-shadow: 0 0 5px rgba(0,255,65,0.2); }
-        .c1 { width: 100px; height: 100px; }
-        .c2 { width: 200px; height: 200px; }
-        .c3 { width: 300px; height: 300px; }
-        .c4 { width: 400px; height: 400px; }
-        .axis { position: absolute; background: rgba(0, 255, 65, 0.4); }
-        .x-axis { width: 100%; height: 1px; top: 50%; left: 0; }
-        .y-axis { width: 1px; height: 100%; left: 50%; top: 0; }
-        .sweep { position: absolute; top: 50%; left: 50%; width: 200px; height: 200px; background: conic-gradient(from 0deg, rgba(0,255,65,0) 0deg, rgba(0,255,65,0.8) 90deg, rgba(0,255,65,0) 90deg); transform-origin: 0% 0%; animation: sweep 4s linear infinite; }
-        @keyframes sweep { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-        .blip { position: absolute; width: 6px; height: 6px; border-radius: 50%; transform: translate(-50%, -50%); animation: pulse 1s infinite, fadeOut 3s forwards; opacity: 1; }
-        .blip.hostile { background-color: #ff0000; box-shadow: 0 0 8px #ff0000; }
-        .blip.friendly { background-color: #00ff41; box-shadow: 0 0 8px #00ff41; }
-        .blip.unknown { background-color: #ffff00; box-shadow: 0 0 8px #ffff00; }
-        @keyframes pulse { 0% { transform: translate(-50%, -50%) scale(1); } 50% { transform: translate(-50%, -50%) scale(1.5); } 100% { transform: translate(-50%, -50%) scale(1); } }
-        @keyframes fadeOut { 0% { opacity: 1; } 80% { opacity: 1; } 100% { opacity: 0; } }
-    </style>
+  <meta charset="UTF-8" />
+  <title>AI AEGIS — Radar Scope</title>
+  <style>
+    :root {
+      --bg: #0a0e14;
+      --green: #00ff41;
+      --green-dim: #006622;
+      --amber: #ffb800;
+      --red: #ff0033;
+      --cyan: #00d4ff;
+      --yellow: #ffff66;
+      --text: #e4e9f0;
+      --dim: #6b7280;
+    }
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: 'JetBrains Mono', 'Courier New', monospace;
+      overflow: hidden;
+    }
+    .stage {
+      position: relative; width: 100vw; height: 100vh;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .scope {
+      position: relative; width: min(96vmin, 96vh); aspect-ratio: 1 / 1;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(0,255,65,0.05) 0%, rgba(0,0,0,0) 70%);
+      border: 1px solid var(--green-dim);
+      box-shadow: 0 0 30px rgba(0,255,65,0.18) inset, 0 0 18px rgba(0,255,65,0.08);
+    }
+    .sweep {
+      position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
+      background: conic-gradient(from 0deg,
+        rgba(0,255,65,0) 0deg,
+        rgba(0,255,65,0.0) 270deg,
+        rgba(0,255,65,0.5) 355deg,
+        rgba(0,255,65,0.85) 360deg);
+      animation: sweep 4s linear infinite;
+      mask: radial-gradient(circle, transparent 0%, black 1%);
+      -webkit-mask: radial-gradient(circle, transparent 0%, black 1%);
+    }
+    @keyframes sweep { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    .crosshair-h, .crosshair-v {
+      position: absolute; background: rgba(0, 255, 65, 0.25);
+      pointer-events: none;
+    }
+    .crosshair-h { top: 50%; left: 0; right: 0; height: 1px; }
+    .crosshair-v { left: 50%; top: 0; bottom: 0; width: 1px; }
+
+    .info {
+      position: absolute; top: 14px; right: 18px;
+      background: rgba(10,14,20,0.7);
+      border: 1px solid #1f2937; border-radius: 4px;
+      padding: 8px 12px; font-size: 12px; color: var(--cyan);
+      backdrop-filter: blur(8px); z-index: 10; pointer-events: none;
+    }
+    .info .label { color: var(--dim); font-size: 10px; letter-spacing: 1px; }
+    .info .row { margin: 2px 0; }
+    .stat {
+      position: absolute; top: 14px; left: 18px;
+      background: rgba(10,14,20,0.7);
+      border: 1px solid #1f2937; border-radius: 4px;
+      padding: 8px 12px; font-size: 12px; color: var(--green);
+      backdrop-filter: blur(8px); z-index: 10; pointer-events: none;
+      letter-spacing: 1px;
+    }
+
+    .blip {
+      position: absolute; width: 10px; height: 10px; border-radius: 50%;
+      transform: translate(-50%, -50%); pointer-events: none;
+      transition: opacity 0.3s, transform 0.3s;
+    }
+    .blip .label {
+      position: absolute; left: 14px; top: -4px;
+      font-size: 9px; color: var(--text); white-space: nowrap;
+      text-shadow: 0 0 4px rgba(0,0,0,0.9);
+    }
+    .blip.hostile { background: var(--red); box-shadow: 0 0 14px var(--red), 0 0 4px var(--red); animation: pulse 1s infinite; }
+    .blip.friendly { background: var(--green); box-shadow: 0 0 10px var(--green); }
+    .blip.unknown { background: var(--yellow); box-shadow: 0 0 10px var(--yellow); animation: blink 0.6s infinite; }
+    .blip.tracked { background: var(--cyan); box-shadow: 0 0 12px var(--cyan); }
+    .blip.painted { transform: translate(-50%, -50%) scale(1.6); filter: brightness(1.6); }
+
+    @keyframes pulse { 0%,100% { transform: translate(-50%,-50%) scale(1); } 50% { transform: translate(-50%,-50%) scale(1.5); } }
+    @keyframes blink { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+    .vector {
+      position: absolute; height: 1px; transform-origin: 0 50%; pointer-events: none;
+      background: linear-gradient(to right, currentColor, transparent);
+      opacity: 0.85;
+    }
+    .vector.hostile { color: var(--red); }
+    .vector.tracked { color: var(--cyan); }
+
+    .brackets {
+      position: absolute; width: 22px; height: 22px;
+      transform: translate(-50%, -50%); pointer-events: none;
+      color: var(--cyan);
+    }
+    .brackets::before, .brackets::after {
+      content: ''; position: absolute; width: 6px; height: 6px;
+      border: 1.5px solid currentColor;
+    }
+    .brackets::before { top: 0; left: 0; border-right: 0; border-bottom: 0; }
+    .brackets::after  { bottom: 0; right: 0; border-left: 0; border-top: 0; }
+
+    .trail-dot {
+      position: absolute; width: 4px; height: 4px; border-radius: 50%;
+      transform: translate(-50%, -50%); pointer-events: none;
+      transition: opacity 1.5s ease-out;
+    }
+    .trail-dot.hostile { background: var(--red); }
+    .trail-dot.friendly { background: var(--green); }
+    .trail-dot.tracked { background: var(--cyan); }
+    .trail-dot.unknown { background: var(--yellow); }
+
+    .ring-label {
+      position: absolute; transform: translate(-50%, -50%);
+      font-size: 9px; color: var(--green-dim);
+      pointer-events: none; user-select: none;
+    }
+    .compass-label {
+      position: absolute; transform: translate(-50%, -50%);
+      font-size: 11px; color: var(--green); font-weight: 700;
+      letter-spacing: 1px; pointer-events: none;
+    }
+    .deg-mark {
+      position: absolute; width: 2px; height: 8px; background: rgba(0,255,65,0.4);
+      transform-origin: center bottom; pointer-events: none;
+    }
+
+    /* Range ring (rendered as absolutely positioned divs to keep DOM clean) */
+    .ring {
+      position: absolute; top: 50%; left: 50%;
+      border: 1px dashed rgba(0,255,65,0.25);
+      border-radius: 50%;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+    }
+  </style>
 </head>
 <body>
-    <div class="radar-container" id="radar">
-        <div class="circle c1"></div>
-        <div class="circle c2"></div>
-        <div class="circle c3"></div>
-        <div class="circle c4"></div>
-        <div class="axis x-axis"></div>
-        <div class="axis y-axis"></div>
-        <div class="sweep"></div>
+  <div class="stage">
+    <div class="scope" id="scope">
+      <div class="sweep" id="sweep"></div>
+      <div class="crosshair-h"></div>
+      <div class="crosshair-v"></div>
+      <div class="stat" id="stat">CONTACTS: 0 | HOSTILE: 0 | FRIENDLY: 0</div>
+      <div class="info">
+        <div class="label">RANGE</div>
+        <div class="row" id="range-readout">2000 km</div>
+        <div class="label">CENTER</div>
+        <div class="row" id="center-readout">33.6844°N, 73.0479°E</div>
+      </div>
     </div>
-    <script>
-        function addBlip(x, y, type) {
-            const radar = document.getElementById('radar');
-            const blip = document.createElement('div');
-            blip.className = 'blip ' + type;
-            // x, y expected in range -1 to 1
-            const left = (x + 1) * 200;
-            const top = (1 - y) * 200;
-            blip.style.left = left + 'px';
-            blip.style.top = top + 'px';
-            radar.appendChild(blip);
-            setTimeout(() => {
-                if (blip.parentNode) blip.parentNode.removeChild(blip);
-            }, 3000);
+  </div>
+
+  <script>
+    (function () {
+      const scope = document.getElementById('scope');
+      const stat = document.getElementById('stat');
+      const sweep = document.getElementById('sweep');
+
+      const RANGES_KM = [50, 100, 250, 500, 1000, 2000];
+      let MAX_RANGE_KM = 2000;
+      let centerLat = 33.6844, centerLng = 73.0479;
+
+      // ---- Build range rings + labels + compass + degree marks ----
+      function buildRings() {
+        // remove old
+        scope.querySelectorAll('.ring,.ring-label,.compass-label,.deg-mark').forEach(n => n.remove());
+        // rings: render each ring at (km / MAX_RANGE_KM) of full scope width
+        RANGES_KM.forEach(km => {
+          if (km > MAX_RANGE_KM) return;
+          const pct = (km / MAX_RANGE_KM) * 100;
+          const ring = document.createElement('div');
+          ring.className = 'ring';
+          ring.style.width = pct + '%';
+          ring.style.height = pct + '%';
+          scope.appendChild(ring);
+          const lbl = document.createElement('div');
+          lbl.className = 'ring-label';
+          lbl.textContent = km + ' km';
+          // place along the +x axis at this radius
+          lbl.style.left = (50 + pct/2 - 1.2) + '%';
+          lbl.style.top = '50%';
+          scope.appendChild(lbl);
+        });
+        // compass labels
+        const dirs = [['N',0],['NE',45],['E',90],['SE',135],['S',180],['SW',225],['W',270],['NW',315]];
+        dirs.forEach(([txt, deg]) => {
+          const lbl = document.createElement('div');
+          lbl.className = 'compass-label';
+          lbl.textContent = txt;
+          const rad = (deg - 90) * Math.PI / 180; // 0deg=N (up)
+          const r = 49.2;
+          lbl.style.left = (50 + r * Math.cos(rad)) + '%';
+          lbl.style.top  = (50 + r * Math.sin(rad)) + '%';
+          scope.appendChild(lbl);
+        });
+        // degree marks every 30°
+        for (let deg = 0; deg < 360; deg += 30) {
+          const mark = document.createElement('div');
+          mark.className = 'deg-mark';
+          mark.style.left = '50%';
+          mark.style.top  = '0%';
+          mark.style.transform = `translate(-50%, 0) rotate(${deg}deg) translateY(-1px)`;
+          mark.style.transformOrigin = '50% 50vmin';
+          // Easier: position at edge of scope along the bearing
+          const rad = (deg - 90) * Math.PI / 180;
+          const r = 49.6;
+          mark.style.left = (50 + r * Math.cos(rad)) + '%';
+          mark.style.top  = (50 + r * Math.sin(rad)) + '%';
+          mark.style.transform = `translate(-50%, -50%) rotate(${deg}deg)`;
+          scope.appendChild(mark);
         }
-    </script>
+      }
+
+      // ---- Contact registry ----
+      const contacts = new Map(); // id -> {angle, distancePct, type, label, el, brackets, vector, trail[], lastSeen}
+
+      function placeBlipEl(blipEl, angleDeg, distancePct) {
+        const rad = (angleDeg - 90) * Math.PI / 180;
+        const r = (distancePct / 100) * 49; // scope radius is 50%
+        const x = 50 + r * Math.cos(rad);
+        const y = 50 + r * Math.sin(rad);
+        blipEl.style.left = x + '%';
+        blipEl.style.top  = y + '%';
+        return { x, y };
+      }
+
+      function ensureContact(id, angle, distancePct, type, label) {
+        let c = contacts.get(id);
+        if (!c) {
+          const el = document.createElement('div');
+          el.className = 'blip ' + type;
+          if (label) {
+            const lblEl = document.createElement('div');
+            lblEl.className = 'label';
+            lblEl.textContent = label;
+            el.appendChild(lblEl);
+          }
+          scope.appendChild(el);
+          // optional brackets for tracked
+          let brackets = null;
+          if (type === 'tracked') {
+            brackets = document.createElement('div');
+            brackets.className = 'brackets';
+            scope.appendChild(brackets);
+          }
+          // optional vector arrow for hostile/tracked
+          let vector = null;
+          if (type === 'hostile' || type === 'tracked') {
+            vector = document.createElement('div');
+            vector.className = 'vector ' + type;
+            scope.appendChild(vector);
+          }
+          c = { angle, distancePct, type, label, el, brackets, vector, trail: [], lastSeen: 0, painted: false };
+          contacts.set(id, c);
+        }
+        c.angle = angle;
+        c.distancePct = distancePct;
+        c.type = type;
+        c.label = label;
+        return c;
+      }
+
+      function refreshContact(c) {
+        const xy = placeBlipEl(c.el, c.angle, c.distancePct);
+        if (c.brackets) { c.brackets.style.left = xy.x + '%'; c.brackets.style.top = xy.y + '%'; }
+        if (c.vector) {
+          // vector arrow points along heading (use angle as proxy for inbound bearing)
+          const len = 6 + c.distancePct * 0.15;
+          c.vector.style.left = xy.x + '%';
+          c.vector.style.top  = xy.y + '%';
+          c.vector.style.width = len + '%';
+          // arrow points OUTWARD (toward target = center) for inbound hostile
+          const inboundDeg = (c.angle + 180) % 360;
+          c.vector.style.transform = `rotate(${inboundDeg - 90}deg)`;
+        }
+      }
+
+      // ---- Trail ----
+      function leaveTrail(c) {
+        const xy = placeBlipEl(document.createElement('div'), c.angle, c.distancePct);
+        const dot = document.createElement('div');
+        dot.className = 'trail-dot ' + c.type;
+        dot.style.left = xy.x + '%';
+        dot.style.top  = xy.y + '%';
+        scope.appendChild(dot);
+        c.trail.push(dot);
+        if (c.trail.length > 5) {
+          const old = c.trail.shift();
+          old.remove();
+        }
+        // fade them
+        c.trail.forEach((d, i) => { d.style.opacity = String((i + 1) / 6); });
+      }
+
+      // ---- Sweep paint detection ----
+      let lastSweepAngle = 0;
+      function getSweepAngle() {
+        // Read computed transform from #sweep (animated by CSS)
+        const cs = getComputedStyle(sweep).transform;
+        if (!cs || cs === 'none') return 0;
+        const m = cs.match(/matrix\(([^)]+)\)/);
+        if (!m) return 0;
+        const v = m[1].split(',').map(parseFloat);
+        const angle = Math.atan2(v[1], v[0]) * 180 / Math.PI;
+        return (angle + 360) % 360;
+      }
+
+      function tickPaint() {
+        const ang = getSweepAngle();
+        // For each contact, see if the sweep crossed it since last frame
+        contacts.forEach(c => {
+          // The sweep visually represents a leading edge from 0 to current angle
+          // We treat "crossing" as: lastSweepAngle < c.angle <= ang (mod 360)
+          let crossed = false;
+          if (lastSweepAngle <= ang) {
+            crossed = (c.angle > lastSweepAngle && c.angle <= ang);
+          } else {
+            // wrap-around
+            crossed = (c.angle > lastSweepAngle || c.angle <= ang);
+          }
+          if (crossed) {
+            c.el.classList.add('painted');
+            setTimeout(() => c.el && c.el.classList.remove('painted'), 1000);
+          }
+        });
+        lastSweepAngle = ang;
+      }
+
+      // ---- Trail loop (every 600ms) ----
+      setInterval(() => {
+        contacts.forEach(c => leaveTrail(c));
+      }, 600);
+
+      // ---- Sweep paint loop ----
+      setInterval(tickPaint, 80);
+
+      // ---- HUD update ----
+      function updateStat() {
+        let hostile = 0, friendly = 0, unknown = 0, tracked = 0;
+        contacts.forEach(c => {
+          if (c.type === 'hostile') hostile++;
+          else if (c.type === 'friendly') friendly++;
+          else if (c.type === 'tracked') tracked++;
+          else unknown++;
+        });
+        stat.textContent = `CONTACTS: ${contacts.size} | HOSTILE: ${hostile} | FRIENDLY: ${friendly} | TRACKED: ${tracked}`;
+      }
+
+      // ---- Public API ----
+      window.addContact = function(angle, distance_pct, type, id, label) {
+        type = type || 'unknown';
+        id = id || ('C-' + Math.random().toString(36).slice(2, 8));
+        distance_pct = Math.max(0, Math.min(100, distance_pct));
+        const c = ensureContact(id, angle % 360, distance_pct, type, label);
+        refreshContact(c);
+        updateStat();
+        return id;
+      };
+      window.updateContact = function(id, newAngle, newDistance, newType) {
+        const c = contacts.get(id);
+        if (!c) return false;
+        if (newAngle != null) c.angle = newAngle % 360;
+        if (newDistance != null) c.distancePct = Math.max(0, Math.min(100, newDistance));
+        if (newType && newType !== c.type) {
+          c.el.className = 'blip ' + newType;
+          c.type = newType;
+        }
+        refreshContact(c);
+        updateStat();
+        return true;
+      };
+      window.removeContact = function(id) {
+        const c = contacts.get(id);
+        if (!c) return;
+        c.el.remove();
+        if (c.brackets) c.brackets.remove();
+        if (c.vector) c.vector.remove();
+        c.trail.forEach(t => t.remove());
+        contacts.delete(id);
+        updateStat();
+      };
+      window.setRadarRange = function(km) {
+        MAX_RANGE_KM = Math.max(50, km);
+        document.getElementById('range-readout').textContent = MAX_RANGE_KM + ' km';
+        buildRings();
+      };
+      window.setRadarCenter = function(lat, lng) {
+        centerLat = lat; centerLng = lng;
+        document.getElementById('center-readout').textContent =
+          `${lat.toFixed(4)}°${lat>=0?'N':'S'}, ${lng.toFixed(4)}°${lng>=0?'E':'W'}`;
+      };
+      window.clearAll = function() {
+        contacts.forEach((_, id) => window.removeContact(id));
+      };
+
+      // ---- postMessage listener ----
+      window.addEventListener('message', (e) => {
+        const msg = e.data;
+        if (!msg || typeof msg !== 'object') return;
+        try {
+          switch (msg.action) {
+            case 'add_contact':
+              window.addContact(
+                msg.payload.angle, msg.payload.distance_pct,
+                msg.payload.type, msg.payload.id, msg.payload.label
+              );
+              break;
+            case 'update_contact':
+              window.updateContact(
+                msg.payload.id, msg.payload.angle, msg.payload.distance_pct, msg.payload.type
+              );
+              break;
+            case 'remove_contact':
+              window.removeContact(msg.payload.id);
+              break;
+            case 'set_range':
+              window.setRadarRange(msg.payload.km);
+              break;
+            case 'set_center':
+              window.setRadarCenter(msg.payload.lat, msg.payload.lng);
+              break;
+            case 'clear':
+              window.clearAll();
+              break;
+          }
+        } catch (err) { console.warn('AEGIS-RADAR msg error', err, msg); }
+      });
+
+      // ---- Init ----
+      buildRings();
+      updateStat();
+    })();
+  </script>
 </body>
 </html>

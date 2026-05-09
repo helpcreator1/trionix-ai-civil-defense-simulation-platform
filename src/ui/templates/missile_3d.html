@@ -1,127 +1,806 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <title>Missile 3D</title>
-    <style> body { margin: 0; background-color: #000; overflow: hidden; } </style>
+  <meta charset="UTF-8" />
+  <title>AI AEGIS — 3D Engagement</title>
+  <style>
+    :root {
+      --bg: #0a0e14;
+      --panel: rgba(19, 24, 32, 0.85);
+      --border: #1f2937;
+      --green: #00ff41;
+      --amber: #ffb800;
+      --red: #ff0033;
+      --cyan: #00d4ff;
+      --text: #e4e9f0;
+      --dim: #6b7280;
+    }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); overflow: hidden; height: 100%; font-family: 'JetBrains Mono', 'Courier New', monospace; }
+    canvas { display: block; }
+    .overlay { position: absolute; pointer-events: none; user-select: none; z-index: 10; }
+    #timecode {
+      top: 12px; left: 12px;
+      background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+      padding: 8px 14px; border-radius: 4px;
+      color: var(--cyan); font-size: 13px; letter-spacing: 1px;
+      box-shadow: 0 0 12px rgba(0,212,255,0.15);
+    }
+    #cam-mode {
+      top: 12px; right: 12px;
+      background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+      padding: 6px 8px; border-radius: 4px;
+      pointer-events: auto;
+    }
+    #cam-mode button {
+      background: transparent; color: var(--dim); border: 0;
+      font-family: inherit; font-size: 11px; cursor: pointer;
+      padding: 4px 8px; border-radius: 3px; letter-spacing: 1px;
+    }
+    #cam-mode button.active { background: rgba(0,212,255,0.15); color: var(--cyan); }
+    #cam-mode button:hover { color: var(--text); }
+    #event-log {
+      bottom: 12px; left: 12px; right: 12px;
+      max-width: 100%;
+      background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+      padding: 8px 12px; border-radius: 4px;
+      font-size: 11px; color: var(--text);
+      max-height: 110px; overflow: hidden;
+    }
+    #event-log .row { display: flex; gap: 10px; padding: 2px 0; opacity: 0.85; }
+    #event-log .row .t { color: var(--dim); min-width: 80px; }
+    #event-log .row.kind-launch .e { color: var(--red); }
+    #event-log .row.kind-intercept .e { color: var(--cyan); }
+    #event-log .row.kind-explosion .e { color: var(--amber); }
+    #event-log .row.kind-info .e { color: var(--green); }
+    #boot {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: var(--bg); color: var(--green); letter-spacing: 2px; font-size: 14px; z-index: 50;
+    }
+    #boot.hidden { display: none; }
+    .pulse { animation: pulse 1.5s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+  </style>
 </head>
 <body>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
-    <script>
-        const scene = new THREE.Scene();
-        scene.background = new THREE.Color(0x000000);
-        
-        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-        camera.position.set(50, 30, 50);
-        camera.lookAt(0, 0, 0);
+  <div id="boot" class="pulse">INITIALIZING 3D ENGAGEMENT GRID...</div>
 
-        const renderer = new THREE.WebGLRenderer({ antialias: true });
-        renderer.setSize(window.innerWidth, window.innerHeight);
-        document.body.appendChild(renderer.domElement);
+  <div id="timecode" class="overlay">ENGAGEMENT TIMECODE: T+00:00:00</div>
 
-        const groundGeometry = new THREE.PlaneGeometry(200, 200);
-        const groundMaterial = new THREE.MeshBasicMaterial({ color: 0x003300, side: THREE.DoubleSide });
-        const ground = new THREE.Mesh(groundGeometry, groundMaterial);
-        ground.rotation.x = -Math.PI / 2;
-        scene.add(ground);
+  <div id="cam-mode" class="overlay">
+    <button data-mode="auto" class="active">AUTO</button>
+    <button data-mode="manual">MANUAL</button>
+    <button data-mode="cinematic">CINEMATIC</button>
+  </div>
 
-        const gridHelper = new THREE.GridHelper(200, 20, 0x00ff41, 0x004400);
-        scene.add(gridHelper);
+  <div id="event-log" class="overlay">
+    <div class="row kind-info"><div class="t">--:--:--</div><div class="e">Awaiting orders...</div></div>
+  </div>
 
-        const projectiles = [];
-        const particles = [];
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
 
-        function launchTrajectory(startPos, endPos, type) {
-            const material = new THREE.MeshBasicMaterial({ color: type === "threat" ? 0xff0000 : 0x0000ff });
-            const geometry = new THREE.SphereGeometry(1, 8, 8);
-            const mesh = new THREE.Mesh(geometry, material);
-            mesh.position.set(startPos[0], startPos[1], startPos[2]);
-            scene.add(mesh);
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-            // Trail
-            const trailGeometry = new THREE.BufferGeometry();
-            const trailMaterial = new THREE.LineBasicMaterial({ color: type === "threat" ? 0xff0000 : 0x0000ff, transparent: true, opacity: 0.5 });
-            const trail = new THREE.Line(trailGeometry, trailMaterial);
-            scene.add(trail);
+    // ---------------------------------------------------------------------
+    // Scene setup
+    // ---------------------------------------------------------------------
+    const W = () => window.innerWidth;
+    const H = () => window.innerHeight;
 
-            projectiles.push({
-                mesh,
-                trail,
-                trailPositions: [],
-                start: new THREE.Vector3(...startPos),
-                end: new THREE.Vector3(...endPos),
-                progress: 0,
-                type
-            });
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x000005);
+    scene.fog = new THREE.FogExp2(0x000010, 0.0015);
+
+    const camera = new THREE.PerspectiveCamera(60, W() / H(), 0.1, 5000);
+    camera.position.set(0, 220, 380);
+    camera.lookAt(0, 0, 0);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+    renderer.setSize(W(), H());
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.1;
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.06;
+    controls.minDistance = 60;
+    controls.maxDistance = 1200;
+    controls.maxPolarAngle = Math.PI * 0.49;
+    controls.target.set(0, 0, 0);
+
+    // ---------------------------------------------------------------------
+    // Starfield (1000 random points)
+    // ---------------------------------------------------------------------
+    {
+      const N = 1000;
+      const positions = new Float32Array(N * 3);
+      for (let i = 0; i < N; i++) {
+        // distribute on a large sphere for parallax depth
+        const r = 1800 + Math.random() * 1200;
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+        positions[i*3+0] = r * Math.sin(phi) * Math.cos(theta);
+        positions[i*3+1] = r * Math.sin(phi) * Math.sin(theta);
+        positions[i*3+2] = r * Math.cos(phi);
+      }
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const mat = new THREE.PointsMaterial({
+        color: 0xffffff, size: 1.4, sizeAttenuation: false, transparent: true, opacity: 0.9
+      });
+      scene.add(new THREE.Points(geom, mat));
+    }
+
+    // ---------------------------------------------------------------------
+    // Lighting
+    // ---------------------------------------------------------------------
+    scene.add(new THREE.AmbientLight(0x223355, 1.2));   // soft blue ambient
+    const sun = new THREE.DirectionalLight(0xffeec8, 0.9);
+    sun.position.set(300, 500, 200);
+    scene.add(sun);
+
+    // Dynamic explosion light pool — reuse to avoid leaks
+    const explosionLights = [];
+
+    // ---------------------------------------------------------------------
+    // Lat/lng -> world projection (Pakistan-centered, slight sphere curvature)
+    // ---------------------------------------------------------------------
+    const CENTER_LAT = 30.5;
+    const CENTER_LNG = 70.0;
+    const DEG_TO_UNITS = 30; // 1° ≈ 30 units
+    const EARTH_BULGE = 0.018; // mild dome curvature
+
+    function llToWorld(lat, lng, alt = 0) {
+      const dx = (lng - CENTER_LNG) * DEG_TO_UNITS;
+      const dz = -(lat - CENTER_LAT) * DEG_TO_UNITS;
+      const r2 = dx*dx + dz*dz;
+      const dy = -EARTH_BULGE * r2 / DEG_TO_UNITS + alt;
+      return new THREE.Vector3(dx, Math.max(dy, -40) + 1, dz);
+    }
+
+    // ---------------------------------------------------------------------
+    // Curved Earth section (subtle blue sphere segment beneath the action)
+    // ---------------------------------------------------------------------
+    {
+      // a giant low-curvature sphere providing the "Earth" backdrop
+      const earthR = 800;
+      const earthGeom = new THREE.SphereGeometry(earthR, 64, 32);
+      const earthMat = new THREE.MeshPhongMaterial({
+        color: 0x0a1f3a, emissive: 0x041223, shininess: 4,
+        transparent: true, opacity: 0.95, side: THREE.FrontSide,
+      });
+      const earth = new THREE.Mesh(earthGeom, earthMat);
+      earth.position.y = -earthR + 8; // most of it below the action plane
+      scene.add(earth);
+
+      // Atmospheric glow (BackSide additive)
+      const glowGeom = new THREE.SphereGeometry(earthR * 1.025, 64, 32);
+      const glowMat = new THREE.MeshBasicMaterial({
+        color: 0x4477aa, transparent: true, opacity: 0.25,
+        side: THREE.BackSide, blending: THREE.AdditiveBlending,
+      });
+      const glow = new THREE.Mesh(glowGeom, glowMat);
+      glow.position.y = -earthR + 8;
+      scene.add(glow);
+    }
+
+    // ---------------------------------------------------------------------
+    // Lat/lng grid (every 5°, fine green)
+    // ---------------------------------------------------------------------
+    {
+      const gridMat = new THREE.LineBasicMaterial({ color: 0x144d2a, transparent: true, opacity: 0.4 });
+      const lines = [];
+      for (let lat = -10; lat <= 70; lat += 5) {
+        const segs = [];
+        for (let lng = 30; lng <= 110; lng += 2) segs.push(llToWorld(lat, lng, 0.4));
+        for (let i = 0; i < segs.length - 1; i++) { lines.push(segs[i], segs[i+1]); }
+      }
+      for (let lng = 30; lng <= 110; lng += 5) {
+        const segs = [];
+        for (let lat = -10; lat <= 70; lat += 2) segs.push(llToWorld(lat, lng, 0.4));
+        for (let i = 0; i < segs.length - 1; i++) { lines.push(segs[i], segs[i+1]); }
+      }
+      const geom = new THREE.BufferGeometry().setFromPoints(lines);
+      scene.add(new THREE.LineSegments(geom, gridMat));
+    }
+
+    // ---------------------------------------------------------------------
+    // Pakistan outline (glowing green Line)
+    // ---------------------------------------------------------------------
+    const PAKISTAN_BORDER_LL = [
+      [37.05,74.90],[36.80,75.50],[36.40,76.10],[35.90,76.80],[35.40,76.90],
+      [34.80,76.40],[34.10,75.30],[33.40,74.30],[32.70,74.70],[32.10,74.65],
+      [31.30,74.65],[30.40,74.50],[29.50,73.70],[28.60,72.10],[27.70,71.10],
+      [26.50,70.30],[25.30,69.80],[24.40,68.90],[23.80,68.20],[24.10,67.20],
+      [24.80,66.40],[25.10,64.60],[25.20,63.10],[25.20,61.65],[26.40,61.80],
+      [27.50,62.40],[28.60,62.30],[29.50,60.90],[30.80,61.70],[31.50,60.80],
+      [32.40,60.50],[33.20,60.90],[34.10,61.20],[34.80,62.40],[35.30,64.20],
+      [36.20,67.80],[36.70,71.20],[37.05,74.90],
+    ];
+    {
+      const pts = PAKISTAN_BORDER_LL.map(([lat,lng]) => llToWorld(lat, lng, 0.8));
+      const geom = new THREE.BufferGeometry().setFromPoints(pts);
+      const mat = new THREE.LineBasicMaterial({ color: 0x00ff41, linewidth: 2, transparent: true, opacity: 0.95 });
+      scene.add(new THREE.Line(geom, mat));
+      // Faint inner fill via a shape — too much work; the line + glow is enough.
+      // Glow halo: render the same line with thicker mesh tube would be ideal,
+      // but LineBasicMaterial doesn't support real width. Fake it with a duplicate
+      // slightly elevated, additive blended.
+      const glowMat = new THREE.LineBasicMaterial({ color: 0x00ff41, transparent: true, opacity: 0.25, blending: THREE.AdditiveBlending });
+      const pts2 = PAKISTAN_BORDER_LL.map(([lat,lng]) => llToWorld(lat, lng, 1.4));
+      scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts2), glowMat));
+    }
+
+    // ---------------------------------------------------------------------
+    // City lights (yellow points) — major Pakistani cities
+    // ---------------------------------------------------------------------
+    const CITY_LIGHTS = [
+      [33.6844, 73.0479, 'Islamabad'],
+      [24.8607, 67.0011, 'Karachi'],
+      [31.5204, 74.3587, 'Lahore'],
+      [34.0151, 71.5249, 'Peshawar'],
+      [30.1798, 66.9750, 'Quetta'],
+      [30.1575, 71.5249, 'Multan'],
+    ];
+    {
+      const positions = new Float32Array(CITY_LIGHTS.length * 3);
+      CITY_LIGHTS.forEach((c, i) => {
+        const v = llToWorld(c[0], c[1], 1.2);
+        positions[i*3+0] = v.x;
+        positions[i*3+1] = v.y;
+        positions[i*3+2] = v.z;
+      });
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const mat = new THREE.PointsMaterial({
+        color: 0xffcc66, size: 8, sizeAttenuation: true, transparent: true, opacity: 0.95
+      });
+      scene.add(new THREE.Points(geom, mat));
+    }
+
+    // ---------------------------------------------------------------------
+    // Defense batteries (6 small shield meshes + pulsing cyan PointLight)
+    // ---------------------------------------------------------------------
+    const BATTERIES = [
+      { id: 'BAT-ISL-01', lat: 33.6844, lng: 73.0479 },
+      { id: 'BAT-KHI-01', lat: 24.8607, lng: 67.0011 },
+      { id: 'BAT-LHE-01', lat: 31.5204, lng: 74.3587 },
+      { id: 'BAT-PEW-01', lat: 34.0151, lng: 71.5249 },
+      { id: 'BAT-UET-01', lat: 30.1798, lng: 66.9750 },
+      { id: 'BAT-MUX-01', lat: 30.1575, lng: 71.5249 },
+    ];
+    const batteryMeshes = {};
+    BATTERIES.forEach(bat => {
+      const grp = new THREE.Group();
+      // Stylized "shield" = cone + box
+      const cone = new THREE.Mesh(
+        new THREE.ConeGeometry(2.2, 5, 6),
+        new THREE.MeshPhongMaterial({ color: 0x00d4ff, emissive: 0x002b3a, shininess: 30 })
+      );
+      cone.position.y = 2.5;
+      grp.add(cone);
+      const base = new THREE.Mesh(
+        new THREE.CylinderGeometry(2.6, 3.2, 1.0, 8),
+        new THREE.MeshPhongMaterial({ color: 0x224455, emissive: 0x000a14 })
+      );
+      base.position.y = 0.5;
+      grp.add(base);
+      // pulsing point light
+      const light = new THREE.PointLight(0x00d4ff, 1.0, 40, 2);
+      light.position.set(0, 5, 0);
+      grp.add(light);
+      grp.userData.light = light;
+      const v = llToWorld(bat.lat, bat.lng, 0);
+      grp.position.copy(v);
+      scene.add(grp);
+      batteryMeshes[bat.id] = grp;
+    });
+
+    // ---------------------------------------------------------------------
+    // Active flying assets + effects
+    // ---------------------------------------------------------------------
+    const projectiles = []; // {id, type, mesh, particles[], from, to, mid, t, dur, onArrive}
+    const explosions = [];  // {particles[], shockwave, flash, life, max}
+    const events = [];      // last 5 strings for the event log
+
+    function logEvent(text, kind='info') {
+      const ts = new Date();
+      const t = `${pad(ts.getHours())}:${pad(ts.getMinutes())}:${pad(ts.getSeconds())}`;
+      events.unshift({ t, text, kind });
+      if (events.length > 5) events.pop();
+      renderEventLog();
+    }
+    function pad(n) { return String(n).padStart(2,'0'); }
+    function renderEventLog() {
+      const el = document.getElementById('event-log');
+      el.innerHTML = events.map(e =>
+        `<div class="row kind-${e.kind}"><div class="t">${e.t}</div><div class="e">${e.text}</div></div>`
+      ).join('');
+    }
+
+    // ---------------------------------------------------------------------
+    // Trajectory helpers (quadratic bezier for arc)
+    // ---------------------------------------------------------------------
+    function bezier(from, to, arcHeight) {
+      const mid = from.clone().add(to).multiplyScalar(0.5);
+      mid.y = Math.max(from.y, to.y) + arcHeight;
+      return { from, to, mid };
+    }
+    function bezierAt(traj, t) {
+      const oneMinusT = 1 - t;
+      const x = oneMinusT*oneMinusT*traj.from.x + 2*oneMinusT*t*traj.mid.x + t*t*traj.to.x;
+      const y = oneMinusT*oneMinusT*traj.from.y + 2*oneMinusT*t*traj.mid.y + t*t*traj.to.y;
+      const z = oneMinusT*oneMinusT*traj.from.z + 2*oneMinusT*t*traj.mid.z + t*t*traj.to.z;
+      return new THREE.Vector3(x, y, z);
+    }
+
+    // ---------------------------------------------------------------------
+    // Threat / Interceptor / Explosion factories
+    // ---------------------------------------------------------------------
+    const SPRITE_MAT_RED = new THREE.SpriteMaterial({
+      map: makeRadialTexture('#ff3344'),
+      blending: THREE.AdditiveBlending, transparent: true, opacity: 0.9, depthWrite: false,
+    });
+    const SPRITE_MAT_CYAN = new THREE.SpriteMaterial({
+      map: makeRadialTexture('#33ddff'),
+      blending: THREE.AdditiveBlending, transparent: true, opacity: 0.9, depthWrite: false,
+    });
+    const SPRITE_MAT_FLASH = new THREE.SpriteMaterial({
+      map: makeRadialTexture('#ffffff'),
+      blending: THREE.AdditiveBlending, transparent: true, opacity: 1.0, depthWrite: false,
+    });
+
+    function makeRadialTexture(hex) {
+      const c = document.createElement('canvas');
+      c.width = c.height = 128;
+      const ctx = c.getContext('2d');
+      const g = ctx.createRadialGradient(64,64,2, 64,64,60);
+      g.addColorStop(0, hex);
+      g.addColorStop(0.4, hex);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g; ctx.fillRect(0,0,128,128);
+      const tex = new THREE.CanvasTexture(c);
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    function buildMissile({ color, length=8, radius=1, exhaustColor=0xff8833, glowMat }) {
+      const grp = new THREE.Group();
+      const body = new THREE.Mesh(
+        new THREE.ConeGeometry(radius, length, 12),
+        new THREE.MeshPhongMaterial({ color, emissive: color, emissiveIntensity: 0.4, shininess: 50 })
+      );
+      body.rotation.x = Math.PI / 2; // point along +z initially; we'll orient in flight
+      grp.add(body);
+      // glow halo sprite
+      const glow = new THREE.Sprite(glowMat.clone());
+      glow.scale.set(length*0.6, length*0.6, 1);
+      grp.add(glow);
+      // exhaust particle pool
+      const PARTS = 60;
+      const positions = new Float32Array(PARTS * 3);
+      const ages = new Float32Array(PARTS);
+      for (let i = 0; i < PARTS; i++) ages[i] = -1;
+      const exGeom = new THREE.BufferGeometry();
+      exGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const exMat = new THREE.PointsMaterial({
+        color: exhaustColor, size: 2.5, transparent: true, opacity: 0.85,
+        blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
+      });
+      const exhaust = new THREE.Points(exGeom, exMat);
+      scene.add(exhaust);
+      return { grp, exhaust, exhaustData: { positions, ages, count: PARTS } };
+    }
+
+    function spawnExhaustParticle(data, worldPos) {
+      // recycle the oldest slot
+      let idx = 0, oldest = Infinity;
+      for (let i = 0; i < data.count; i++) {
+        if (data.ages[i] > oldest) continue;
+        if (data.ages[i] === -1) { idx = i; break; }
+        oldest = data.ages[i]; idx = i;
+      }
+      data.positions[idx*3+0] = worldPos.x + (Math.random()-0.5)*0.6;
+      data.positions[idx*3+1] = worldPos.y + (Math.random()-0.5)*0.6;
+      data.positions[idx*3+2] = worldPos.z + (Math.random()-0.5)*0.6;
+      data.ages[idx] = 0;
+    }
+
+    function ageExhaust(exhaust, data, dt) {
+      let dirty = false;
+      for (let i = 0; i < data.count; i++) {
+        if (data.ages[i] < 0) continue;
+        data.ages[i] += dt;
+        if (data.ages[i] > 1.5) {
+          data.ages[i] = -1;
+          data.positions[i*3+1] -= 0.0001; // hide in-place
+          dirty = true;
         }
+      }
+      if (dirty) {
+        exhaust.geometry.attributes.position.needsUpdate = true;
+      }
+    }
 
-        function createExplosion(position) {
-            for (let i = 0; i < 50; i++) {
-                const geometry = new THREE.BoxGeometry(0.5, 0.5, 0.5);
-                const material = new THREE.MeshBasicMaterial({ color: 0xff8800 });
-                const particle = new THREE.Mesh(geometry, material);
-                particle.position.copy(position);
-                
-                const velocity = new THREE.Vector3(
-                    (Math.random() - 0.5) * 2,
-                    (Math.random() - 0.5) * 2,
-                    (Math.random() - 0.5) * 2
-                );
-                
-                scene.add(particle);
-                particles.push({ mesh: particle, velocity, life: 1.0 });
-            }
+    function launchProjectile({ id, type, fromV, toV, arcHeight, dur, onArrive }) {
+      const isThreat = type === 'threat';
+      const built = buildMissile({
+        color: isThreat ? 0xff3344 : 0x33ddff,
+        length: isThreat ? 8 : 6,
+        radius: isThreat ? 1 : 0.8,
+        exhaustColor: isThreat ? 0xff8833 : 0x33ddff,
+        glowMat: isThreat ? SPRITE_MAT_RED : SPRITE_MAT_CYAN,
+      });
+      scene.add(built.grp);
+      const traj = bezier(fromV, toV, arcHeight);
+      projectiles.push({
+        id, type, mesh: built.grp, exhaust: built.exhaust, exhaustData: built.exhaustData,
+        traj, t: 0, dur, onArrive
+      });
+      logEvent(`${isThreat ? 'THREAT' : 'INTERCEPTOR'} launched [${id || '?'}]`, isThreat ? 'launch' : 'intercept');
+    }
+
+    function triggerExplosionWorld(worldPos, scaleMul = 1.0) {
+      // ---- 200-particle burst (orange/yellow/white) ----
+      const N = 200;
+      const positions = new Float32Array(N * 3);
+      const velocities = new Float32Array(N * 3);
+      const colorArr = new Float32Array(N * 3);
+      for (let i = 0; i < N; i++) {
+        positions[i*3+0] = worldPos.x;
+        positions[i*3+1] = worldPos.y;
+        positions[i*3+2] = worldPos.z;
+        const dir = new THREE.Vector3(
+          (Math.random()-0.5), (Math.random()*0.7+0.1), (Math.random()-0.5)
+        ).normalize().multiplyScalar((6 + Math.random()*10) * scaleMul);
+        velocities[i*3+0] = dir.x;
+        velocities[i*3+1] = dir.y;
+        velocities[i*3+2] = dir.z;
+        // color mix orange/yellow/white
+        const r = Math.random();
+        if (r < 0.5) { colorArr[i*3+0]=1.0; colorArr[i*3+1]=0.55; colorArr[i*3+2]=0.15; }
+        else if (r < 0.85) { colorArr[i*3+0]=1.0; colorArr[i*3+1]=0.85; colorArr[i*3+2]=0.30; }
+        else { colorArr[i*3+0]=1.0; colorArr[i*3+1]=0.95; colorArr[i*3+2]=0.85; }
+      }
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geom.setAttribute('color', new THREE.BufferAttribute(colorArr, 3));
+      const mat = new THREE.PointsMaterial({
+        size: 2.0 * scaleMul, vertexColors: true, transparent: true, opacity: 1.0,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      });
+      const pts = new THREE.Points(geom, mat);
+      scene.add(pts);
+
+      // ---- shockwave ring ----
+      const ringGeom = new THREE.RingGeometry(0.5, 1.0, 48);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff, transparent: true, opacity: 0.7, side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      });
+      const ring = new THREE.Mesh(ringGeom, ringMat);
+      ring.position.copy(worldPos);
+      ring.rotation.x = -Math.PI / 2;
+      scene.add(ring);
+
+      // ---- flash sprite ----
+      const flash = new THREE.Sprite(SPRITE_MAT_FLASH.clone());
+      flash.position.copy(worldPos);
+      flash.scale.set(20*scaleMul, 20*scaleMul, 1);
+      scene.add(flash);
+
+      // ---- smoke particles (gray, drift up) ----
+      const SN = 60;
+      const smokePos = new Float32Array(SN * 3);
+      const smokeVel = new Float32Array(SN * 3);
+      for (let i = 0; i < SN; i++) {
+        smokePos[i*3+0] = worldPos.x + (Math.random()-0.5)*4;
+        smokePos[i*3+1] = worldPos.y + (Math.random()-0.5)*2;
+        smokePos[i*3+2] = worldPos.z + (Math.random()-0.5)*4;
+        smokeVel[i*3+0] = (Math.random()-0.5)*0.6;
+        smokeVel[i*3+1] = 0.6 + Math.random()*0.8;
+        smokeVel[i*3+2] = (Math.random()-0.5)*0.6;
+      }
+      const smokeGeom = new THREE.BufferGeometry();
+      smokeGeom.setAttribute('position', new THREE.BufferAttribute(smokePos, 3));
+      const smokeMat = new THREE.PointsMaterial({
+        color: 0x666666, size: 6 * scaleMul, transparent: true, opacity: 0.55,
+        blending: THREE.NormalBlending, depthWrite: false,
+      });
+      const smoke = new THREE.Points(smokeGeom, smokeMat);
+      scene.add(smoke);
+
+      // ---- dynamic point light ----
+      const eLight = new THREE.PointLight(0xff8833, 5.0 * scaleMul, 80, 2);
+      eLight.position.copy(worldPos);
+      scene.add(eLight);
+      explosionLights.push(eLight);
+
+      // ---- camera shake ----
+      cameraShake = { until: performance.now() + 500, mag: 1.5 * scaleMul };
+
+      explosions.push({
+        particles: pts, particleVel: velocities,
+        ring, flash, light: eLight, smoke, smokeVel,
+        life: 0, max: 4.0,
+      });
+
+      logEvent(`Explosion at (${worldPos.x.toFixed(0)}, ${worldPos.z.toFixed(0)}) scale ${scaleMul.toFixed(1)}`, 'explosion');
+    }
+
+    let cameraShake = { until: 0, mag: 0 };
+
+    // ---------------------------------------------------------------------
+    // Public API (window-level for parent postMessage dispatch)
+    // ---------------------------------------------------------------------
+    function batteryById(id) { return batteryMeshes[id] ? batteryMeshes[id].position : null; }
+    function nearestBatteryWorld(worldPos) {
+      let best = null, bestD = Infinity;
+      for (const id of Object.keys(batteryMeshes)) {
+        const p = batteryMeshes[id].position;
+        const d = p.distanceToSquared(worldPos);
+        if (d < bestD) { bestD = d; best = p; }
+      }
+      return best || new THREE.Vector3(0, 0, 0);
+    }
+
+    window.launchThreat = function(originLat, originLng, targetLat, targetLng, threatType, id) {
+      const fromV = llToWorld(originLat, originLng, 30);
+      const toV   = llToWorld(targetLat, targetLng, 0);
+      const dist  = fromV.distanceTo(toV);
+      const arc   = Math.max(50, Math.min(250, dist * 0.35));
+      const dur   = 6.0;
+      const tid   = id || `T-${Date.now()}`;
+      launchProjectile({
+        id: tid, type: 'threat', fromV, toV, arcHeight: arc, dur,
+        onArrive: () => triggerExplosionWorld(toV, 1.0),
+      });
+    };
+    window.launchInterceptor = function(batteryLat, batteryLng, threatId, weaponType) {
+      // Find the threat in flight (if any) to compute intercept point
+      const threatProj = projectiles.find(p => p.type === 'threat' && p.id === threatId)
+                       || projectiles.find(p => p.type === 'threat');
+      const fromV = (batteryLat != null && batteryLng != null)
+        ? llToWorld(batteryLat, batteryLng, 5)
+        : (Object.values(batteryMeshes)[0]?.position.clone() || new THREE.Vector3(0,5,0));
+      let toV;
+      if (threatProj) {
+        // intercept ~60% along the threat's remaining trajectory
+        const tInt = Math.min(0.95, threatProj.t + 0.4);
+        toV = bezierAt(threatProj.traj, tInt);
+      } else {
+        toV = nearestBatteryWorld(fromV).clone().add(new THREE.Vector3(0, 60, 0));
+      }
+      const dist = fromV.distanceTo(toV);
+      const arc  = Math.max(30, Math.min(180, dist * 0.3));
+      const dur  = 3.5;
+      // pulse the launching battery
+      const bat = Object.values(batteryMeshes).find(m => m.position.distanceTo(fromV) < 6);
+      if (bat) bat.userData.light.intensity = 4.0;
+      launchProjectile({
+        id: `I-${Date.now()}`, type: 'interceptor', fromV, toV, arcHeight: arc, dur,
+        onArrive: () => {
+          triggerExplosionWorld(toV, 0.8);
+          // Remove the threat that was being intercepted (best-effort)
+          const ix = projectiles.findIndex(p => p.type === 'threat' && p.id === threatId);
+          if (ix >= 0) {
+            scene.remove(projectiles[ix].mesh);
+            scene.remove(projectiles[ix].exhaust);
+            projectiles.splice(ix, 1);
+          }
+        },
+      });
+    };
+    window.triggerExplosion = function(lat, lng, altitude=0, scale=1.0) {
+      triggerExplosionWorld(llToWorld(lat, lng, altitude), scale);
+    };
+    window.resetScene = function() {
+      while (projectiles.length) {
+        const p = projectiles.pop();
+        scene.remove(p.mesh); scene.remove(p.exhaust);
+      }
+      while (explosions.length) {
+        const e = explosions.pop();
+        scene.remove(e.particles); scene.remove(e.ring); scene.remove(e.flash); scene.remove(e.smoke);
+        scene.remove(e.light);
+      }
+      events.length = 0;
+      logEvent('Scene reset', 'info');
+    };
+    window.setCameraMode = function(mode) {
+      cameraMode = mode;
+      controls.enabled = (mode === 'manual');
+      document.querySelectorAll('#cam-mode button').forEach(b =>
+        b.classList.toggle('active', b.dataset.mode === mode));
+      logEvent(`Camera mode: ${mode.toUpperCase()}`, 'info');
+    };
+
+    // Camera mode toggle buttons
+    document.querySelectorAll('#cam-mode button').forEach(btn => {
+      btn.addEventListener('click', () => window.setCameraMode(btn.dataset.mode));
+    });
+
+    // Listen for parent postMessage commands
+    window.addEventListener('message', (e) => {
+      const msg = e.data;
+      if (!msg || typeof msg !== 'object') return;
+      try {
+        switch (msg.action) {
+          case 'launch_threat':
+            window.launchThreat(
+              msg.payload.origin_lat, msg.payload.origin_lng,
+              msg.payload.target_lat, msg.payload.target_lng,
+              msg.payload.threat_class, msg.payload.id
+            );
+            break;
+          case 'launch_interceptor':
+            window.launchInterceptor(
+              msg.payload.battery_lat, msg.payload.battery_lng,
+              msg.payload.threat_id, msg.payload.weapon
+            );
+            break;
+          case 'explosion':
+            window.triggerExplosion(
+              msg.payload.lat, msg.payload.lng,
+              msg.payload.altitude || 0, msg.payload.scale || 1.0
+            );
+            break;
+          case 'reset':
+            window.resetScene();
+            break;
+          case 'camera_mode':
+            window.setCameraMode(msg.payload.mode);
+            break;
         }
+      } catch (err) { console.warn('AEGIS-3D msg error', err, msg); }
+    });
 
-        function animate() {
-            requestAnimationFrame(animate);
+    // ---------------------------------------------------------------------
+    // Animation loop
+    // ---------------------------------------------------------------------
+    let cameraMode = 'auto';
+    let last = performance.now();
+    let bootHidden = false;
+    const sessionStart = performance.now();
 
-            // Update projectiles
-            for (let i = projectiles.length - 1; i >= 0; i--) {
-                const p = projectiles[i];
-                p.progress += 0.01;
-                
-                if (p.progress >= 1) {
-                    scene.remove(p.mesh);
-                    scene.remove(p.trail);
-                    if (p.type === "interceptor" || p.type === "threat") {
-                        createExplosion(p.end);
-                    }
-                    projectiles.splice(i, 1);
-                    continue;
-                }
+    function animate() {
+      requestAnimationFrame(animate);
+      const now = performance.now();
+      const dt = Math.min((now - last) / 1000, 0.05);
+      last = now;
 
-                // Parabolic trajectory
-                const currentPos = new THREE.Vector3().lerpVectors(p.start, p.end, p.progress);
-                const height = Math.sin(p.progress * Math.PI) * 20; // Arc height
-                currentPos.y += height;
+      // --- timecode ---
+      const elapsed = Math.floor((now - sessionStart) / 1000);
+      const hh = pad(Math.floor(elapsed / 3600));
+      const mm = pad(Math.floor((elapsed % 3600) / 60));
+      const ss = pad(elapsed % 60);
+      document.getElementById('timecode').textContent = `ENGAGEMENT TIMECODE: T+${hh}:${mm}:${ss}`;
 
-                p.mesh.position.copy(currentPos);
-                
-                p.trailPositions.push(currentPos.x, currentPos.y, currentPos.z);
-                if (p.trailPositions.length > 90) p.trailPositions.splice(0, 3); // Max 30 segments
-                
-                p.trail.geometry.setAttribute('position', new THREE.Float32BufferAttribute(p.trailPositions, 3));
-            }
+      // --- battery pulse ---
+      Object.values(batteryMeshes).forEach((g, i) => {
+        const phase = (now / 800) + i * 0.7;
+        g.userData.light.intensity = 1.0 + 0.6 * Math.sin(phase) + 0.3;
+        // Decay any boosted intensity from interceptor launches
+        g.userData.light.intensity = Math.min(g.userData.light.intensity, 4.0) * 0.96 + g.userData.light.intensity * 0.04;
+      });
 
-            // Update particles
-            for (let i = particles.length - 1; i >= 0; i--) {
-                const p = particles[i];
-                p.life -= 0.02;
-                if (p.life <= 0) {
-                    scene.remove(p.mesh);
-                    particles.splice(i, 1);
-                    continue;
-                }
-                p.mesh.position.add(p.velocity);
-                p.mesh.material.opacity = p.life;
-                p.mesh.material.transparent = true;
-            }
-
-            renderer.render(scene, camera);
+      // --- projectiles ---
+      for (let i = projectiles.length - 1; i >= 0; i--) {
+        const p = projectiles[i];
+        p.t += dt / p.dur;
+        if (p.t >= 1.0) {
+          scene.remove(p.mesh); scene.remove(p.exhaust);
+          projectiles.splice(i, 1);
+          if (p.onArrive) try { p.onArrive(); } catch(e) {}
+          continue;
         }
+        const pos = bezierAt(p.traj, p.t);
+        // orient missile along velocity
+        const next = bezierAt(p.traj, Math.min(1.0, p.t + 0.01));
+        p.mesh.position.copy(pos);
+        p.mesh.lookAt(next);
+        // exhaust spawn
+        spawnExhaustParticle(p.exhaustData, pos);
+        ageExhaust(p.exhaust, p.exhaustData, dt);
+      }
 
-        animate();
-    </script>
+      // --- explosions ---
+      for (let i = explosions.length - 1; i >= 0; i--) {
+        const e = explosions[i];
+        e.life += dt;
+        const lifeT = e.life / e.max;
+        // particles
+        const pos = e.particles.geometry.attributes.position.array;
+        for (let k = 0; k < pos.length; k += 3) {
+          pos[k+0] += e.particleVel[k+0] * dt;
+          pos[k+1] += e.particleVel[k+1] * dt;
+          pos[k+2] += e.particleVel[k+2] * dt;
+          // gravity
+          e.particleVel[k+1] -= 4.0 * dt;
+        }
+        e.particles.geometry.attributes.position.needsUpdate = true;
+        e.particles.material.opacity = Math.max(0, 1 - lifeT);
+        // ring expand
+        const ringScale = 1 + lifeT * 50;
+        e.ring.scale.set(ringScale, ringScale, 1);
+        e.ring.material.opacity = Math.max(0, 0.7 * (1 - lifeT));
+        // flash
+        const fT = Math.min(1, e.life / 0.3);
+        const fade = e.life < 0.3 ? fT : 1 - Math.min(1, (e.life - 0.3) / 1.0);
+        e.flash.material.opacity = Math.max(0, fade);
+        e.flash.scale.set(20 + 30 * lifeT, 20 + 30 * lifeT, 1);
+        // smoke drift
+        const spos = e.smoke.geometry.attributes.position.array;
+        for (let k = 0; k < spos.length; k += 3) {
+          spos[k+0] += e.smokeVel[k+0] * dt;
+          spos[k+1] += e.smokeVel[k+1] * dt;
+          spos[k+2] += e.smokeVel[k+2] * dt;
+        }
+        e.smoke.geometry.attributes.position.needsUpdate = true;
+        e.smoke.material.opacity = Math.max(0, 0.55 * (1 - lifeT));
+        // light decay
+        e.light.intensity = Math.max(0, 5.0 * (1 - lifeT));
+        if (e.life >= e.max) {
+          scene.remove(e.particles); scene.remove(e.ring); scene.remove(e.flash); scene.remove(e.smoke);
+          scene.remove(e.light);
+          explosions.splice(i, 1);
+        }
+      }
+
+      // --- camera mode ---
+      if (cameraMode === 'auto') {
+        // gentle tracking: aim at midpoint of any active threat trajectory
+        if (projectiles.length > 0) {
+          const p = projectiles[0];
+          const mid = bezierAt(p.traj, p.t);
+          controls.target.lerp(mid, 0.04);
+        } else {
+          controls.target.lerp(new THREE.Vector3(0,0,0), 0.02);
+        }
+      } else if (cameraMode === 'cinematic') {
+        const angle = now * 0.0001;
+        const r = 480;
+        camera.position.set(Math.cos(angle) * r, 220, Math.sin(angle) * r);
+        camera.lookAt(controls.target);
+      }
+      controls.update();
+
+      // --- camera shake ---
+      if (cameraShake.until > now) {
+        camera.position.x += (Math.random() - 0.5) * cameraShake.mag;
+        camera.position.y += (Math.random() - 0.5) * cameraShake.mag;
+        camera.position.z += (Math.random() - 0.5) * cameraShake.mag;
+      }
+
+      renderer.render(scene, camera);
+
+      if (!bootHidden && now - sessionStart > 600) {
+        document.getElementById('boot').classList.add('hidden');
+        bootHidden = true;
+        logEvent('3D engagement grid online', 'info');
+      }
+    }
+
+    window.addEventListener('resize', () => {
+      camera.aspect = W() / H();
+      camera.updateProjectionMatrix();
+      renderer.setSize(W(), H());
+    });
+
+    animate();
+  </script>
 </body>
 </html>

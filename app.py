@@ -1,30 +1,46 @@
-"""AI AEGIS — Gradio command-center UI wired to the LangGraph defense pipeline."""
+"""AI AEGIS — Pakistan Civil Defense Command Center (Gradio Blocks UI).
+
+Pro UI overhaul: top nav with live clock + status pills, floating Command Console
+(4 tabs), 3-tab main viewport (Live Map / 3D Engagement / Radar Scope), live agent
+transmission sidebar, 6-cell status bar. Iframes communicate with the Python side
+via a JSON 'bus' element polled by a tiny client-side dispatcher.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import html
+import html as html_lib
 import json
 import os
+import random
+import time
 from datetime import datetime
 from pathlib import Path
 
 import gradio as gr
 
 from src.config import CITY_COORDINATES
-from src.core.defense_systems import get_inventory
+from src.core import agent_adapters
+from src.core.defense_systems import DEFENSE_SYSTEMS, get_inventory
+from src.core.locations import (
+    DEFENSE_BATTERIES,
+    PAKISTAN_LOCATIONS,
+    battery_for_weapon,
+    compute_origin,
+    find_location,
+)
 from src.core.pipeline import stream_defense_pipeline
-from src.core.threat_generator import generate_swarm, generate_threat
-from src.core.weather import get_weather
+from src.core.threat_generator import THREAT_CLASSES, generate_swarm, generate_threat
+from src.ui.map_builder import build_pakistan_map
 
 # ---------------------------------------------------------------------------
-# Static visualisation templates
+# Bootstrap: install agent schema adapters
 # ---------------------------------------------------------------------------
+
+agent_adapters.install()
 
 ROOT = Path(__file__).resolve().parent
 TEMPLATES_DIR = ROOT / "src" / "ui" / "templates"
-
-CITY_NAMES = list(CITY_COORDINATES.keys())
 
 
 def _read_template(name: str) -> str:
@@ -32,25 +48,225 @@ def _read_template(name: str) -> str:
     try:
         return path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return f"<html><body style='background:#0a0a0a;color:#00ff41;font-family:monospace;padding:20px'>[{name} not found]</body></html>"
-
-
-def _iframe(srcdoc: str, height: int = 280) -> str:
-    escaped = html.escape(srcdoc, quote=True)
-    return (
-        f'<iframe srcdoc="{escaped}" '
-        f'style="width:100%;height:{height}px;border:1px solid #00ff41;'
-        f'background:#0a0a0a;border-radius:6px" '
-        f'sandbox="allow-scripts allow-same-origin"></iframe>'
-    )
+        return f"<html><body style='background:#0a0e14;color:#ff0033;font-family:monospace;padding:20px'>[{name} not found]</body></html>"
 
 
 RADAR_HTML = _read_template("radar.html")
 MISSILE_HTML = _read_template("missile_3d.html")
-DASHBOARD_HTML = _read_template("dashboard.html")
 
 # ---------------------------------------------------------------------------
-# Formatting helpers
+# Threat type menu
+# ---------------------------------------------------------------------------
+
+THREAT_TYPE_MENU = [
+    ("Consumer Drone",          "drone"),
+    ("Military UAV",            "military_uav"),
+    ("Drone Swarm (20 units)",  "drone_swarm"),
+    ("Cruise Missile",          "cruise_missile"),
+    ("Anti-Ship Missile",       "anti_ship"),
+    ("Tactical Ballistic",      "ballistic"),
+    ("ICBM",                    "icbm"),
+    ("Hypersonic Glide",        "hypersonic"),
+    ("Fighter Jet",             "fighter"),
+    ("Mortar Salvo",            "mortar"),
+]
+THREAT_LABELS = [m[0] for m in THREAT_TYPE_MENU]
+THREAT_LABEL_TO_CLASS = {m[0]: m[1] for m in THREAT_TYPE_MENU}
+
+LOCATION_LABELS = [f"{loc['name']} ({loc['city']})" for loc in PAKISTAN_LOCATIONS]
+LOCATION_LABEL_TO_NAME = {f"{loc['name']} ({loc['city']})": loc["name"] for loc in PAKISTAN_LOCATIONS}
+
+AGENT_BADGES = {
+    "radar_analyst":      {"icon": "[RDR]", "name": "RADAR ANALYST",   "color": "#00d4ff"},
+    "weather_intel":      {"icon": "[WTH]", "name": "WEATHER INTEL",   "color": "#7dd3fc"},
+    "tactical_commander": {"icon": "[TAC]", "name": "TACTICAL CMD",    "color": "#ffb800"},
+    "intercept_executor": {"icon": "[INT]", "name": "INTERCEPT EXEC",  "color": "#ff0033"},
+    "battle_assessor":    {"icon": "[BAR]", "name": "BATTLE ASSESS",   "color": "#00ff41"},
+    "battle_assessor_passthrough": {"icon": "[--]", "name": "SYSTEM",  "color": "#6b7280"},
+    "system":             {"icon": "[SYS]", "name": "AEGIS SYSTEM",    "color": "#6b7280"},
+}
+
+# ---------------------------------------------------------------------------
+# CSS / Design system
+# ---------------------------------------------------------------------------
+
+CSS = """
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=JetBrains+Mono:wght@400;500;700&display=swap');
+
+:root {
+  --aegis-bg: #0a0e14;
+  --aegis-bg2: #131820;
+  --aegis-border: #1f2937;
+  --aegis-green: #00ff41;
+  --aegis-amber: #ffb800;
+  --aegis-red: #ff0033;
+  --aegis-cyan: #00d4ff;
+  --aegis-text: #e4e9f0;
+  --aegis-dim: #6b7280;
+}
+
+body, .gradio-container, .gradio-container * { font-family: 'JetBrains Mono', monospace; }
+.gradio-container { background: var(--aegis-bg) !important; color: var(--aegis-text) !important; max-width: 100% !important; padding: 0 !important; }
+
+.aegis-nav {
+  position: sticky; top: 0; z-index: 100;
+  background: linear-gradient(180deg, rgba(10,14,20,0.95), rgba(19,24,32,0.85));
+  border-bottom: 1px solid var(--aegis-border);
+  padding: 10px 18px; height: 60px;
+  display: flex; align-items: center; justify-content: space-between;
+  backdrop-filter: blur(12px);
+  font-family: 'Orbitron', sans-serif;
+}
+.aegis-nav .brand { display: flex; align-items: center; gap: 10px; }
+.aegis-nav .brand .logo { font-size: 22px; }
+.aegis-nav .brand .title { font-size: 16px; letter-spacing: 3px; color: var(--aegis-green); font-weight: 700; }
+.aegis-nav .brand .subtitle { font-size: 10px; letter-spacing: 2px; color: var(--aegis-dim); }
+.aegis-nav .pills { display: flex; gap: 10px; }
+.aegis-nav .clock { font-family: 'JetBrains Mono', monospace; color: var(--aegis-cyan); font-size: 14px; letter-spacing: 1px; }
+
+.aegis-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 12px; border-radius: 16px;
+  font-size: 11px; letter-spacing: 1px; font-family: 'JetBrains Mono', monospace;
+  background: rgba(19,24,32,0.7); border: 1px solid var(--aegis-border);
+}
+.aegis-pill .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.aegis-pill.green { color: var(--aegis-green); border-color: rgba(0,255,65,0.35); }
+.aegis-pill.green .dot { background: var(--aegis-green); box-shadow: 0 0 6px var(--aegis-green); animation: aegis-pulse 1.5s infinite; }
+.aegis-pill.amber { color: var(--aegis-amber); border-color: rgba(255,184,0,0.35); }
+.aegis-pill.amber .dot { background: var(--aegis-amber); box-shadow: 0 0 6px var(--aegis-amber); }
+.aegis-pill.red { color: var(--aegis-red); border-color: rgba(255,0,51,0.45); animation: aegis-alert 1s infinite; }
+.aegis-pill.red .dot { background: var(--aegis-red); box-shadow: 0 0 8px var(--aegis-red); animation: aegis-pulse 0.6s infinite; }
+.aegis-pill.cyan { color: var(--aegis-cyan); border-color: rgba(0,212,255,0.35); }
+.aegis-pill.cyan .dot { background: var(--aegis-cyan); box-shadow: 0 0 6px var(--aegis-cyan); }
+
+@keyframes aegis-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+@keyframes aegis-alert {
+  0%,100% { box-shadow: 0 0 0 0 rgba(255,0,51,0.6); }
+  50%     { box-shadow: 0 0 12px 3px rgba(255,0,51,0.5); }
+}
+@keyframes aegis-fade-in {
+  from { opacity: 0; transform: translateY(-6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+#aegis-console-toggle {
+  position: fixed !important;
+  top: 78px !important; left: 14px !important;
+  width: 48px !important; height: 48px !important;
+  border-radius: 50% !important;
+  background: var(--aegis-bg2) !important;
+  border: 2px solid var(--aegis-green) !important;
+  color: var(--aegis-green) !important;
+  font-family: 'Orbitron', sans-serif !important; font-weight: 900 !important;
+  font-size: 18px !important; letter-spacing: 0 !important;
+  z-index: 200 !important; cursor: pointer !important;
+  box-shadow: 0 0 16px rgba(0,255,65,0.5) !important;
+  animation: aegis-pulse 2s infinite !important;
+  padding: 0 !important; min-width: 0 !important;
+}
+#aegis-console-toggle:hover { box-shadow: 0 0 24px rgba(0,255,65,0.85) !important; }
+
+.aegis-console {
+  background: rgba(10,14,20,0.92) !important;
+  border-right: 1px solid var(--aegis-border);
+  backdrop-filter: blur(12px);
+  padding: 18px 14px !important;
+  min-width: 320px !important;
+  box-shadow: 4px 0 18px rgba(0,255,65,0.08);
+}
+.aegis-console h3 {
+  font-family: 'Orbitron', sans-serif; letter-spacing: 2px;
+  color: var(--aegis-green); font-size: 13px; margin: 4px 0 12px 0;
+}
+
+.aegis-stream {
+  background: rgba(10,14,20,0.85) !important;
+  border-left: 1px solid var(--aegis-border);
+  padding: 10px 12px !important;
+  min-width: 320px !important;
+  height: calc(100vh - 200px);
+  overflow-y: auto;
+}
+.aegis-stream-title {
+  font-family: 'Orbitron', sans-serif; letter-spacing: 2px;
+  color: var(--aegis-red); font-size: 12px; font-weight: 700;
+  display: flex; align-items: center; gap: 8px; margin-bottom: 10px;
+}
+.aegis-stream-title .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--aegis-red); box-shadow: 0 0 8px var(--aegis-red); animation: aegis-pulse 0.8s infinite; }
+.agent-card {
+  background: rgba(19,24,32,0.85);
+  border-left: 3px solid var(--aegis-cyan);
+  padding: 8px 10px; margin: 6px 0; border-radius: 4px;
+  font-size: 11px; line-height: 1.4;
+  animation: aegis-fade-in 0.3s ease-out;
+}
+.agent-card .head { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; }
+.agent-card .badge {
+  font-family: 'Orbitron', sans-serif; font-size: 10px; letter-spacing: 1px; font-weight: 700;
+  padding: 2px 6px; border-radius: 3px; background: rgba(0,0,0,0.4);
+}
+.agent-card .ts { color: var(--aegis-dim); font-size: 10px; margin-left: auto; }
+.agent-card .body { color: var(--aegis-text); font-size: 11px; }
+.agent-card .body .k { color: var(--aegis-dim); }
+.agent-card .body .v { color: var(--aegis-text); }
+
+.aegis-status-bar {
+  background: rgba(10,14,20,0.95) !important;
+  border-top: 1px solid var(--aegis-border);
+  padding: 10px !important;
+  height: 80px;
+}
+.aegis-cell {
+  background: rgba(19,24,32,0.8); border: 1px solid var(--aegis-border);
+  border-radius: 4px; padding: 8px 12px; min-height: 60px;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.aegis-cell .label { font-size: 10px; letter-spacing: 1.5px; color: var(--aegis-dim); }
+.aegis-cell .value { font-family: 'Orbitron', sans-serif; font-weight: 700; font-size: 22px; }
+.aegis-cell .sub { font-size: 9px; color: var(--aegis-dim); }
+.aegis-cell.cyan .value { color: var(--aegis-cyan); }
+.aegis-cell.green .value { color: var(--aegis-green); }
+.aegis-cell.red .value { color: var(--aegis-red); }
+.aegis-cell.amber .value { color: var(--aegis-amber); }
+
+.aegis-launch-btn {
+  background: linear-gradient(135deg, #ff0033, #b8002a) !important;
+  color: white !important; font-family: 'Orbitron', sans-serif !important;
+  letter-spacing: 2px !important; font-weight: 900 !important;
+  border: 1px solid rgba(255,0,51,0.6) !important;
+  box-shadow: 0 0 14px rgba(255,0,51,0.4) !important;
+  padding: 14px !important; border-radius: 4px !important;
+}
+.aegis-launch-btn:hover { box-shadow: 0 0 24px rgba(255,0,51,0.7) !important; }
+
+.aegis-swarm-btn {
+  background: linear-gradient(135deg, #ffb800, #b88200) !important;
+  color: #0a0e14 !important; font-family: 'Orbitron', sans-serif !important;
+  letter-spacing: 2px !important; font-weight: 900 !important;
+}
+
+.aegis-tab-content { padding: 6px 4px; }
+.weapon-card {
+  background: rgba(19,24,32,0.85); border: 1px solid var(--aegis-border);
+  border-radius: 4px; padding: 8px 10px; margin: 6px 0; font-size: 11px;
+}
+.weapon-card .name { color: var(--aegis-cyan); font-family: 'Orbitron', sans-serif; letter-spacing: 1px; font-weight: 700; }
+.weapon-card .bar { background: var(--aegis-bg); height: 6px; border-radius: 3px; margin: 4px 0; overflow: hidden; }
+.weapon-card .bar > div { height: 100%; background: linear-gradient(90deg, var(--aegis-green), var(--aegis-cyan)); }
+.weapon-card .meta { display: flex; gap: 10px; color: var(--aegis-dim); font-size: 10px; }
+.weapon-card.depleted .name { color: var(--aegis-red); }
+.weapon-card.low .name { color: var(--aegis-amber); }
+
+#aegis-bus textarea, #aegis-bus { display: none !important; }
+
+.aegis-vp { background: var(--aegis-bg2); border: 1px solid var(--aegis-border); border-radius: 4px; }
+
+.gradio-container .tabs > .tab-nav button { font-family: 'Orbitron', sans-serif !important; letter-spacing: 1.5px !important; font-size: 12px !important; }
+"""
+
+# ---------------------------------------------------------------------------
+# Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -58,116 +274,290 @@ def _ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
-def _threats_to_rows(threats: list[dict]) -> list[list]:
-    rows = []
-    for t in threats:
-        rows.append(
-            [
-                t.get("id", "")[:8],
-                t.get("threat_class", ""),
-                round(float(t.get("distance_km", 0)), 1),
-                round(float(t.get("altitude_m", 0)), 0),
-                round(float(t.get("speed_kmh", 0)), 0),
-                t.get("trajectory", ""),
-            ]
-        )
-    return rows
+def _iframe(srcdoc: str, height: int = 540, elem_id: str | None = None) -> str:
+    escaped = html_lib.escape(srcdoc, quote=True)
+    eid = f' id="{elem_id}"' if elem_id else ""
+    return (
+        f'<iframe{eid} srcdoc="{escaped}" '
+        f'class="aegis-vp" '
+        f'style="width:100%;height:{height}px;border:1px solid #1f2937;background:#0a0e14;border-radius:6px" '
+        f'sandbox="allow-scripts allow-same-origin"></iframe>'
+    )
 
 
-def _format_node_update(node: str, partial: dict) -> str:
-    """Render a streamed pipeline update into a chat-style line."""
+def _bearing_to_radar_angle(bearing_deg: float) -> float:
+    """Map a bearing FROM origin TO target (compass) onto radar bearing where
+    inbound threats appear at their bearing-of-origin (i.e. threats coming from
+    the east show up east of center)."""
+    return (bearing_deg + 180.0) % 360.0
+
+
+def _enrich_threat(
+    threat: dict,
+    target_loc: dict,
+    speed_mult: float = 1.0,
+    rng: random.Random | None = None,
+) -> dict:
+    """Augment a threat dict with origin/target/bearing fields the UI needs."""
+    rng = rng or random
+    lat0, lng0, dist_km, bearing = compute_origin(
+        target_loc["lat"], target_loc["lng"], threat["threat_class"], rng=rng
+    )
+    threat = dict(threat)
+    threat["target_name"] = target_loc["name"]
+    threat["target_city"] = target_loc.get("city")
+    threat["target_lat"]  = target_loc["lat"]
+    threat["target_lng"]  = target_loc["lng"]
+    threat["origin_lat"]  = lat0
+    threat["origin_lng"]  = lng0
+    threat["distance_km"] = dist_km
+    threat["bearing_to_target_deg"] = bearing
+    threat["speed_kmh"]   = float(threat.get("speed_kmh", 0)) * speed_mult
+    return threat
+
+
+def _agent_card_html(node: str, partial: dict, threats_by_id: dict) -> str:
+    badge = AGENT_BADGES.get(node, AGENT_BADGES["system"])
+    color = badge["color"]
+    body_html = _format_agent_body(node, partial, threats_by_id)
+    return (
+        f'<div class="agent-card" style="border-left-color:{color};">'
+        f'  <div class="head">'
+        f'    <span class="badge" style="color:{color};border:1px solid {color}40;">{badge["icon"]} {badge["name"]}</span>'
+        f'    <span class="ts">{_ts()}</span>'
+        f'  </div>'
+        f'  <div class="body">{body_html}</div>'
+        f'</div>'
+    )
+
+
+def _kv(k: str, v) -> str:
+    return f'<span class="k">{k}:</span> <span class="v">{v}</span>'
+
+
+def _format_agent_body(node: str, partial: dict, threats_by_id: dict) -> str:
     if not partial:
-        return f"[{_ts()}] {node}: (no update)"
+        return '<span class="k">(no update)</span>'
 
     if node == "weather_intel":
-        weather = partial.get("weather", {})
-        cond = weather.get("condition", "?")
-        wind = weather.get("wind_kmh", 0)
-        vis = weather.get("visibility_km", 0)
-        return (
-            f"[{_ts()}] WEATHER INTEL  | condition={cond}  "
-            f"wind={wind:.0f}km/h  visibility={vis:.1f}km"
-        )
+        w = partial.get("weather", {}) or {}
+        return " &nbsp;".join([
+            _kv("condition", w.get("condition", "?")),
+            _kv("wind", f"{w.get('wind_kmh',0):.0f} km/h"),
+            _kv("visibility", f"{w.get('visibility_km',0):.1f} km"),
+        ])
 
     if node == "radar_analyst":
         analyses = partial.get("radar_analyses", []) or []
         a = analyses[0] if analyses else {}
-        return (
-            f"[{_ts()}] RADAR ANALYST  | id={str(a.get('threat_id',''))[:8]}  "
-            f"class={a.get('classification','?')}  "
-            f"priority={a.get('priority','?')}  "
-            f"conf={a.get('confidence','?')}"
-        )
+        tid_short = str(a.get("threat_id", ""))[:8]
+        return "<br>".join([
+            " &nbsp;".join([
+                _kv("id", tid_short),
+                _kv("class", a.get("classification") or a.get("threat_class") or "?"),
+                _kv("severity", a.get("severity", "?")),
+                _kv("priority", a.get("priority", "?")),
+                _kv("confidence", a.get("confidence", "?")),
+            ]),
+            f'<div style="color:#9ca3af;margin-top:4px;font-style:italic">"{html_lib.escape(str(a.get("reasoning",""))[:160])}"</div>'
+            if a.get("reasoning") else "",
+        ])
 
     if node == "tactical_commander":
         plan = partial.get("engagement_plan", {}) or {}
         assignments = plan.get("assignments", []) or []
-        summary = plan.get("summary", "")
-        lines = [f"[{_ts()}] TACTICAL CMDR  | {len(assignments)} assignments  ({summary})"]
-        for a in assignments[:6]:
+        summary = plan.get("summary") or plan.get("tactical_notes") or ""
+        lines = [_kv("assignments", len(assignments))]
+        for a in assignments[:5]:
             lines.append(
-                f"           -> {str(a.get('threat_id',''))[:8]} "
-                f"=> {a.get('weapon','?')}"
+                f'&nbsp;&nbsp;-> {str(a.get("threat_id",""))[:8]} '
+                f'<span style="color:#ffb800">{a.get("weapon","?")}</span>'
             )
-        if len(assignments) > 6:
-            lines.append(f"           -> (+{len(assignments)-6} more)")
-        return "\n".join(lines)
+        if len(assignments) > 5:
+            lines.append(f'&nbsp;&nbsp;-> (+{len(assignments)-5} more)')
+        if summary:
+            lines.append(f'<div style="color:#9ca3af;margin-top:4px;font-style:italic">{html_lib.escape(str(summary)[:180])}</div>')
+        return "<br>".join(lines)
 
     if node == "intercept_executor":
         results = partial.get("intercept_results", []) or []
         r = results[0] if results else {}
-        flag = "HIT" if r.get("success") else "MISS"
-        return (
-            f"[{_ts()}] INTERCEPT EXEC | id={str(r.get('threat_id',''))[:8]}  "
-            f"weapon={r.get('weapon','?')}  {flag}  "
-            f"kp={r.get('kill_probability',0):.2f}  cost=${r.get('cost',0):,}"
-        )
+        success = bool(r.get("success"))
+        flag_color = "#00ff41" if success else "#ff0033"
+        flag_text = "HIT" if success else "MISS"
+        return " &nbsp;".join([
+            _kv("id", str(r.get("threat_id",""))[:8]),
+            _kv("weapon", r.get("weapon", "?")),
+            f'<span style="color:{flag_color};font-weight:700">{flag_text}</span>',
+            _kv("kp", f"{float(r.get('kill_probability',0) or 0):.2f}"),
+            _kv("cost", f"${int(r.get('cost',0) or 0):,}"),
+        ])
 
     if node == "battle_assessor":
         rep = partial.get("final_report", {}) or {}
-        return (
-            f"[{_ts()}] BATTLE ASSESS  | neutralized={rep.get('neutralized','?')}  "
-            f"leakers={rep.get('leakers','?')}  "
-            f"total_cost=${rep.get('total_cost',0):,}\n"
-            f"           summary: {rep.get('summary','')}"
-        )
+        lines = [
+            " &nbsp;".join([
+                _kv("neutralized", rep.get("neutralized", "?")),
+                _kv("leakers", rep.get("leakers", "?")),
+                _kv("total cost", f"${int(rep.get('total_cost',0) or 0):,}"),
+            ])
+        ]
+        if rep.get("tactical_assessment"):
+            lines.append(f'<div style="color:#9ca3af;margin-top:4px;font-style:italic">{html_lib.escape(str(rep["tactical_assessment"])[:240])}</div>')
+        elif rep.get("summary"):
+            lines.append(f'<div style="color:#9ca3af;margin-top:4px;font-style:italic">{html_lib.escape(str(rep["summary"])[:240])}</div>')
+        return "<br>".join(lines)
 
     if node == "battle_assessor_passthrough":
-        return f"[{_ts()}] (no assignments — skipping intercepts)"
+        return '<span class="k">no assignments — skipping intercepts</span>'
 
-    return f"[{_ts()}] {node}: {json.dumps(partial, default=str)[:200]}"
+    return f'<pre style="font-size:10px;color:#9ca3af;margin:0;">{html_lib.escape(json.dumps(partial, default=str)[:200])}</pre>'
+
+# ---------------------------------------------------------------------------
+# UI fragment renderers
+# ---------------------------------------------------------------------------
 
 
-def _initial_chat(city: str, threats: list[dict]) -> str:
-    coords = CITY_COORDINATES.get(city, ("?", "?"))
-    lines = [
-        "================= AI AEGIS DEFENSE PIPELINE =================",
-        f"[{_ts()}] City: {city}  ({coords[0]}, {coords[1]})",
-        f"[{_ts()}] Threats inbound: {len(threats)}",
-    ]
-    for t in threats[:10]:
-        lines.append(
-            f"           - {str(t.get('id',''))[:8]} {t.get('threat_class','?')} "
-            f"@ {t.get('distance_km',0):.1f}km, "
-            f"alt {t.get('altitude_m',0):.0f}m, "
-            f"spd {t.get('speed_kmh',0):.0f}km/h"
+def render_top_nav(threat_level: str = "DEFCON-3", threat_color: str = "amber") -> str:
+    return f"""
+<div class="aegis-nav">
+  <div class="brand">
+    <span class="logo" style="color:#00ff41;">AEGIS</span>
+    <div>
+      <div class="title">AI AEGIS</div>
+      <div class="subtitle">PAKISTAN CIVIL DEFENSE COMMAND</div>
+    </div>
+  </div>
+  <div class="pills">
+    <span class="aegis-pill green"><span class="dot"></span>SYSTEM ONLINE</span>
+    <span class="aegis-pill {threat_color}"><span class="dot"></span>THREAT LEVEL: {threat_level}</span>
+    <span class="aegis-pill cyan"><span class="dot"></span>COVERAGE: NATIONAL</span>
+  </div>
+  <div class="clock" id="aegis-clock">--:--:--</div>
+</div>
+<script>
+(function(){{
+  function tick(){{
+    const el = document.getElementById('aegis-clock');
+    if (!el) return;
+    const d = new Date();
+    const p = n => String(n).padStart(2,'0');
+    el.textContent = `${{p(d.getHours())}}:${{p(d.getMinutes())}}:${{p(d.getSeconds())}} PKT`;
+  }}
+  tick(); if (window.__aegisClockInt) clearInterval(window.__aegisClockInt);
+  window.__aegisClockInt = setInterval(tick, 1000);
+}})();
+</script>
+"""
+
+
+def render_status_bar(stats: dict) -> str:
+    detected = stats.get("detected", 0)
+    neutralized = stats.get("neutralized", 0)
+    leaked = stats.get("leaked", 0)
+    cost = stats.get("cost", 0)
+    inv = stats.get("inventory", get_inventory())
+    success_rate = (neutralized / detected * 100) if detected else 0
+    cells = []
+    cells.append(_status_cell("THREATS DETECTED", str(detected), "cyan"))
+    cells.append(_status_cell("NEUTRALIZED", str(neutralized), "green"))
+    cells.append(_status_cell("LEAKED", str(leaked), "red"))
+    sr_color = "green" if success_rate >= 90 else ("amber" if success_rate >= 70 else "red")
+    cells.append(_status_cell("SUCCESS RATE", f"{success_rate:.0f}%", sr_color))
+    cost_m = cost / 1_000_000.0
+    cpk = (cost / neutralized) if neutralized else 0
+    cells.append(_status_cell("TOTAL COST", f"${cost_m:.2f}M", "amber", sub=f"${cpk:,.0f}/kill" if neutralized else ""))
+    # Readiness: average inventory percent across the 6 weapons.
+    rd = []
+    for w, specs in DEFENSE_SYSTEMS.items():
+        cur = inv.get(w, specs.get("inventory", 0))
+        cap = specs.get("inventory", 1) or 1
+        rd.append(min(1.0, cur / cap))
+    rd_pct = (sum(rd) / len(rd)) * 100 if rd else 100
+    rd_color = "green" if rd_pct >= 70 else ("amber" if rd_pct >= 40 else "red")
+    cells.append(_status_cell("READINESS", f"{rd_pct:.0f}%", rd_color))
+    return f'<div style="display:grid;grid-template-columns:repeat(6,1fr);gap:10px;">{"".join(cells)}</div>'
+
+
+def _status_cell(label: str, value: str, color: str = "cyan", sub: str = "") -> str:
+    return (
+        f'<div class="aegis-cell {color}">'
+        f'  <div class="label">{label}</div>'
+        f'  <div class="value">{value}</div>'
+        f'  {f"<div class=\"sub\">{sub}</div>" if sub else ""}'
+        f'</div>'
+    )
+
+
+def render_arsenal(inventory: dict) -> str:
+    cards = []
+    icons = {
+        "iron_dome":   "[ID]",
+        "patriot_pac3":"[PAT]",
+        "thaad":       "[TH]",
+        "laser_dew":   "[LSR]",
+        "phalanx":     "[PHX]",
+        "davids_sling":"[DS]",
+    }
+    for w, specs in DEFENSE_SYSTEMS.items():
+        cur = inventory.get(w, specs.get("inventory", 0))
+        cap = specs.get("inventory", 1) or 1
+        pct = max(0, min(100, int(cur / cap * 100)))
+        cls = "depleted" if cur == 0 else ("low" if pct < 30 else "")
+        status = "DEPLETED" if cur == 0 else ("LOW STOCK" if pct < 30 else "READY")
+        status_color = "#ff0033" if cur == 0 else ("#ffb800" if pct < 30 else "#00ff41")
+        cards.append(
+            f'<div class="weapon-card {cls}">'
+            f'  <div style="display:flex;justify-content:space-between;">'
+            f'    <span class="name">{icons.get(w,"")} {w.upper().replace("_"," ")}</span>'
+            f'    <span style="color:{status_color};font-size:10px;letter-spacing:1px;">{status}</span>'
+            f'  </div>'
+            f'  <div class="bar"><div style="width:{pct}%"></div></div>'
+            f'  <div class="meta">'
+            f'    <span>{cur}/{cap}</span>'
+            f'    <span>${specs.get("cost",0):,}/shot</span>'
+            f'    <span>kill {specs.get("kill_rate",0):.0%}</span>'
+            f'  </div>'
+            f'</div>'
         )
-    if len(threats) > 10:
-        lines.append(f"           - (+{len(threats)-10} more)")
-    lines.append("-------------------------------------------------------------")
-    return "\n".join(lines)
+    return "".join(cards)
+
+
+def render_battery_status() -> str:
+    rows = []
+    for bat in DEFENSE_BATTERIES:
+        rows.append(
+            f'<div style="display:flex;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid #1f2937;font-size:11px;">'
+            f'  <span style="width:8px;height:8px;border-radius:50%;background:#00ff41;box-shadow:0 0 6px #00ff41;"></span>'
+            f'  <span style="color:#00d4ff;">{bat["id"]}</span>'
+            f'  <span style="color:#e4e9f0;flex:1;">{bat["name"]}</span>'
+            f'  <span style="color:#6b7280;">{bat["weapon"]}</span>'
+            f'</div>'
+        )
+    return "".join(rows)
+
+
+def render_threat_history(history: list) -> str:
+    if not history:
+        return '<div style="color:#6b7280;font-size:11px;padding:8px;">No launches yet.</div>'
+    cards = []
+    for h in history[-3:][::-1]:
+        cards.append(
+            f'<div style="background:rgba(19,24,32,0.85);border-left:2px solid #ff0033;padding:6px 8px;margin:4px 0;font-size:10px;border-radius:3px;">'
+            f'  <div style="color:#ff0033;font-weight:700;">{h.get("threat_class","?")}</div>'
+            f'  <div style="color:#e4e9f0;">→ {h.get("target_name","?")}</div>'
+            f'  <div style="color:#6b7280;">{h.get("ts","")}</div>'
+            f'</div>'
+        )
+    return "".join(cards)
 
 
 # ---------------------------------------------------------------------------
-# Async-to-sync streaming bridge for Gradio generators
+# Async-to-sync streaming bridge
 # ---------------------------------------------------------------------------
 
 
 def _run_pipeline_sync(threats: list[dict]):
-    """Drive the async stream from a sync generator (Gradio handler).
-
-    Yields ``(node_name, partial_update)`` tuples in arrival order.
-    """
     loop = asyncio.new_event_loop()
     try:
         agen = stream_defense_pipeline(threats).__aiter__()
@@ -182,126 +572,396 @@ def _run_pipeline_sync(threats: list[dict]):
 
 
 # ---------------------------------------------------------------------------
-# Gradio handlers
+# Bus: JSON command sequence the JS dispatcher polls and sends to iframes
 # ---------------------------------------------------------------------------
 
 
-def _run(city: str, threats: list[dict]):
-    """Common generator for both single-threat and swarm runs.
+def _bus_payload(commands: list[dict]) -> str:
+    return json.dumps({"seq": time.time_ns(), "commands": commands})
 
-    Yields tuples matching the outputs: (chat_text, threat_rows, status).
-    """
-    chat = _initial_chat(city, threats)
-    rows = _threats_to_rows(threats)
-    status = f"Engaging {len(threats)} threat(s) over {city}…"
-    yield chat, rows, status
+
+# ---------------------------------------------------------------------------
+# Main launch handler (single threat OR swarm)
+# ---------------------------------------------------------------------------
+
+
+def _build_threats_for_launch(threat_label: str, target_label: str, speed_mult: float, swarm: bool) -> list[dict]:
+    threat_class = THREAT_LABEL_TO_CLASS.get(threat_label, "drone")
+    target_name = LOCATION_LABEL_TO_NAME.get(target_label) if target_label else None
+    if not target_name:
+        # Fallback: pick a random location.
+        target_loc = random.choice(PAKISTAN_LOCATIONS)
+    else:
+        target_loc = find_location(target_name) or random.choice(PAKISTAN_LOCATIONS)
+
+    if swarm:
+        # 20 mixed threats fanning across 5 cities so the map looks alive.
+        targets = random.sample(PAKISTAN_LOCATIONS, k=min(20, len(PAKISTAN_LOCATIONS)))
+        rng = random.Random()
+        out = []
+        for i, tgt in enumerate(targets):
+            t = generate_threat()
+            # Bias half to the menu pick, half random (visual variety).
+            if i % 2 == 0:
+                t["threat_class"] = threat_class
+                specs = THREAT_CLASSES.get(threat_class, {})
+                if specs:
+                    t["speed_kmh"] = random.uniform(*specs["speed_kmh"])
+                    t["altitude_m"] = random.uniform(*specs["alt_m"])
+            t = _enrich_threat(t, tgt, speed_mult=speed_mult, rng=rng)
+            out.append(t)
+        return out
+
+    # Single threat
+    t = generate_threat()
+    t["threat_class"] = threat_class
+    specs = THREAT_CLASSES.get(threat_class, {})
+    if specs:
+        t["speed_kmh"]  = random.uniform(*specs["speed_kmh"])
+        t["altitude_m"] = random.uniform(*specs["alt_m"])
+    return [_enrich_threat(t, target_loc, speed_mult=speed_mult)]
+
+
+def _initial_bus_commands(threats: list[dict]) -> list[dict]:
+    """Return the immediate post-launch dispatch: 3D launches + radar contacts."""
+    cmds = []
+    for t in threats:
+        cmds.append({
+            "action": "launch_threat",
+            "payload": {
+                "id": t["id"],
+                "origin_lat": t["origin_lat"], "origin_lng": t["origin_lng"],
+                "target_lat": t["target_lat"], "target_lng": t["target_lng"],
+                "threat_class": t["threat_class"],
+            },
+        })
+        radar_angle = _bearing_to_radar_angle(t["bearing_to_target_deg"])
+        # Distance % of radar range (clamp to scope)
+        max_range_km = 2000
+        dist_pct = min(100, max(5, t.get("distance_km", 100) / max_range_km * 100))
+        cmds.append({
+            "action": "add_contact",
+            "payload": {
+                "id": t["id"], "angle": radar_angle,
+                "distance_pct": dist_pct,
+                "type": "hostile",
+                "label": t.get("threat_class", "?"),
+            },
+        })
+    return cmds
+
+
+def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
+    threats = _build_threats_for_launch(threat_label, target_label, float(speed_mult or 1.0), bool(swarm_mode))
+    threats_by_id = {t["id"]: t for t in threats}
+
+    # Initial UI state
+    detected = len(threats)
+    neutralized = 0
+    leaked = 0
+    total_cost = 0
+    inventory = get_inventory()
+    feed_html = ""
+
+    # Initial agent card
+    intro = (
+        f'<div class="agent-card" style="border-left-color:#ffb800;">'
+        f'  <div class="head"><span class="badge" style="color:#ffb800;border:1px solid #ffb80055;">[CMD] LAUNCH</span>'
+        f'  <span class="ts">{_ts()}</span></div>'
+        f'  <div class="body">'
+        f'    <span class="k">threats:</span> <span class="v">{detected}</span> &nbsp;'
+        f'    <span class="k">primary class:</span> <span class="v">{threats[0]["threat_class"]}</span><br>'
+        f'    <span class="k">primary target:</span> <span class="v">{threats[0]["target_name"]}</span> '
+        f'    <span class="k">city:</span> <span class="v">{threats[0]["target_city"]}</span>'
+        f'  </div>'
+        f'</div>'
+    )
+    feed_html += intro
+
+    # Initial bus dispatch (3D + radar)
+    bus = _bus_payload(_initial_bus_commands(threats))
+
+    # Build map (with threats, no intercepts yet)
+    map_html = _iframe(build_pakistan_map(threats=threats, inventory=inventory), height=540, elem_id="aegis-map-frame")
+
+    # Update history
+    new_history = list(history or [])
+    for t in threats:
+        new_history.append({"threat_class": t["threat_class"], "target_name": t["target_name"], "ts": _ts()})
+    new_history = new_history[-20:]
+
+    nav = render_top_nav("DEFCON-2", "red")
+    status_bar = render_status_bar({"detected": detected, "neutralized": 0, "leaked": 0, "cost": 0, "inventory": inventory})
+
+    yield (
+        feed_html, map_html, bus, nav, status_bar,
+        render_arsenal(inventory), render_threat_history(new_history),
+        new_history,
+    )
+
+    # Stream pipeline
+    intercept_count = 0
+    pending_cmds: list[dict] = []
+    intercept_records: list[dict] = []
 
     for node, partial in _run_pipeline_sync(threats):
-        line = _format_node_update(node, partial)
-        chat = chat + "\n" + line
-        yield chat, rows, status
+        feed_html = _agent_card_html(node, partial, threats_by_id) + feed_html
 
-    inv = get_inventory()
-    inv_line = "  ".join(f"{k}={v}" for k, v in inv.items())
-    chat += f"\n[{_ts()}] INVENTORY: {inv_line}"
-    chat += "\n=============== ENGAGEMENT COMPLETE ==============="
-    yield chat, rows, f"Engagement complete over {city}."
+        if node == "intercept_executor":
+            results = partial.get("intercept_results", []) or []
+            for r in results:
+                intercept_records.append(r)
+                tid = r.get("threat_id")
+                weapon = r.get("weapon", "iron_dome")
+                bat = battery_for_weapon(weapon)
+                # Push interceptor launch
+                if bat:
+                    pending_cmds.append({
+                        "action": "launch_interceptor",
+                        "payload": {
+                            "battery_lat": bat["lat"], "battery_lng": bat["lng"],
+                            "threat_id": tid, "weapon": weapon,
+                        },
+                    })
+                # Update radar contact (tracked or removed)
+                if r.get("success"):
+                    pending_cmds.append({"action": "remove_contact", "payload": {"id": tid}})
+                # Tally
+                if r.get("success"):
+                    neutralized += 1
+                else:
+                    leaked += 1
+                total_cost += int(r.get("cost", 0) or 0)
+                intercept_count += 1
+                # Inventory snapshot
+                inventory = get_inventory()
+
+        elif node == "battle_assessor":
+            rep = partial.get("final_report", {}) or {}
+            # Trust the assessor's tally if present
+            n2 = rep.get("neutralized")
+            l2 = rep.get("leakers")
+            c2 = rep.get("total_cost")
+            if n2 is not None: neutralized = int(n2)
+            if l2 is not None: leaked = int(l2)
+            if c2 is not None: total_cost = int(c2)
+            inventory = get_inventory()
+
+        bus = _bus_payload(pending_cmds)
+        status_bar = render_status_bar({
+            "detected": detected, "neutralized": neutralized,
+            "leaked": leaked, "cost": total_cost, "inventory": inventory,
+        })
+
+        yield (
+            feed_html, map_html, bus, nav, status_bar,
+            render_arsenal(inventory), render_threat_history(new_history),
+            new_history,
+        )
+
+    # Final pass — re-render map with intercept outcomes and update DEFCON
+    map_html = _iframe(
+        build_pakistan_map(threats=threats, intercepts=intercept_records, inventory=inventory),
+        height=540, elem_id="aegis-map-frame",
+    )
+    nav = render_top_nav("DEFCON-3", "amber")
+    status_bar = render_status_bar({
+        "detected": detected, "neutralized": neutralized,
+        "leaked": leaked, "cost": total_cost, "inventory": inventory,
+    })
+    yield (
+        feed_html, map_html, bus, nav, status_bar,
+        render_arsenal(inventory), render_threat_history(new_history),
+        new_history,
+    )
 
 
-def handle_single(city: str):
-    threats = [generate_threat()]
-    yield from _run(city, threats)
-
-
-def handle_swarm(city: str):
-    threats = generate_swarm(20)
-    yield from _run(city, threats)
-
-
-def handle_reset():
+def handle_reset(history):
+    nav = render_top_nav("DEFCON-3", "amber")
+    inventory = get_inventory()
+    map_html = _iframe(build_pakistan_map(inventory=inventory), height=540, elem_id="aegis-map-frame")
+    bus = _bus_payload([{"action": "reset", "payload": {}}, {"action": "clear", "payload": {}}])
     return (
-        "",
-        [],
-        "Idle.",
+        "", map_html, bus, nav,
+        render_status_bar({"detected": 0, "neutralized": 0, "leaked": 0, "cost": 0, "inventory": inventory}),
+        render_arsenal(inventory),
+        render_threat_history(history or []),
+        history or [],
     )
 
 
 # ---------------------------------------------------------------------------
-# UI
+# Bus dispatcher JS (installed via demo.load(js=...))
 # ---------------------------------------------------------------------------
 
+DISPATCHER_JS = r"""
+() => {
+  if (window.__aegisBootstrapped) return;
+  window.__aegisBootstrapped = true;
+  let lastSeq = 0;
+  function tick() {
+    const bus = document.querySelector('#aegis-bus textarea');
+    if (!bus || !bus.value) return;
+    let payload;
+    try { payload = JSON.parse(bus.value); } catch { return; }
+    if (!payload || payload.seq === lastSeq) return;
+    lastSeq = payload.seq;
+    const cmds = payload.commands || [];
+    const iframes = document.querySelectorAll('iframe.aegis-vp');
+    cmds.forEach(c => {
+      iframes.forEach(f => {
+        try { f.contentWindow.postMessage(c, '*'); } catch {}
+      });
+    });
+  }
+  setInterval(tick, 200);
 
-CSS = """
-.aegis-title { color: #00ff41; font-family: 'Courier New', monospace; letter-spacing: 2px; }
-.aegis-chat textarea {
-    background-color: #0a0a0a !important;
-    color: #00ff41 !important;
-    font-family: 'Courier New', monospace !important;
-    font-size: 12px !important;
+  // Keyboard shortcut: 'C' toggles command console FAB
+  document.addEventListener('keydown', (e) => {
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+    if (e.key === 'c' || e.key === 'C') {
+      const fab = document.getElementById('aegis-console-toggle');
+      if (fab) fab.click();
+    }
+  });
 }
-.aegis-status { color: #ffcc00; font-family: 'Courier New', monospace; }
 """
 
 
+# ---------------------------------------------------------------------------
+# UI builder
+# ---------------------------------------------------------------------------
+
+
 def build_app() -> gr.Blocks:
+    initial_inventory = get_inventory()
+
     with gr.Blocks(title="AI AEGIS Command Center", css=CSS, theme=gr.themes.Base()) as demo:
-        gr.Markdown("# AI AEGIS — Multi-Agent Civil Defense", elem_classes=["aegis-title"])
+        # Top nav (live-updated by handlers)
+        nav = gr.HTML(value=render_top_nav(), elem_id="aegis-nav")
+
+        # Floating command console toggle FAB
+        fab = gr.Button("CMD", elem_id="aegis-console-toggle")
+
+        # State
+        console_open = gr.State(False)
+        history_state = gr.State([])
+        # Hidden bus
+        bus = gr.Textbox(value="", elem_id="aegis-bus", visible=True)
 
         with gr.Row():
-            city = gr.Dropdown(
-                CITY_NAMES,
-                value="Islamabad",
-                label="Defended City",
-                scale=2,
-            )
-            single_btn = gr.Button("Generate Single Threat", variant="primary", scale=1)
-            swarm_btn = gr.Button("Swarm Attack (20)", variant="stop", scale=1)
-            reset_btn = gr.Button("Reset", scale=1)
+            # ---- Command Console (left, collapsible) ----
+            with gr.Column(visible=False, scale=0, min_width=340, elem_classes=["aegis-console"]) as console_col:
+                with gr.Tabs():
+                    with gr.TabItem("Threat Launch"):
+                        gr.HTML('<h3>INITIATE THREAT SCENARIO</h3>')
+                        threat_dd = gr.Dropdown(
+                            THREAT_LABELS, value=THREAT_LABELS[0],
+                            label="Threat Type", elem_id="aegis-threat-dd",
+                        )
+                        target_dd = gr.Dropdown(
+                            LOCATION_LABELS, value=LOCATION_LABELS[0],
+                            label="Target Location", elem_id="aegis-target-dd",
+                        )
+                        speed_slider = gr.Slider(
+                            minimum=0.5, maximum=2.0, value=1.0, step=0.05,
+                            label="Speed Override (x normal)",
+                        )
+                        launch_btn = gr.Button("LAUNCH THREAT", elem_classes=["aegis-launch-btn"])
+                        swarm_btn = gr.Button("SWARM ATTACK (20)", elem_classes=["aegis-swarm-btn"])
+                        reset_btn = gr.Button("Reset Engagement", variant="secondary")
+                        gr.HTML('<h3 style="margin-top:14px;">RECENT LAUNCHES</h3>')
+                        history_html = gr.HTML(render_threat_history([]))
 
-        status = gr.Markdown("Idle.", elem_classes=["aegis-status"])
+                    with gr.TabItem("Tactical Map"):
+                        gr.HTML('<h3>PAKISTAN AIRSPACE OVERVIEW</h3>')
+                        gr.Checkbox(label="Show Defense Coverage", value=True)
+                        gr.Checkbox(label="Show Active Threats", value=True)
+                        gr.Checkbox(label="Show Defense Batteries", value=True)
+                        gr.Button("Center on Pakistan")
+                        gr.HTML('<h3 style="margin-top:10px;">DEFENSE BATTERIES</h3>')
+                        gr.HTML(render_battery_status())
 
-        with gr.Row():
-            with gr.Column(scale=1):
-                gr.Markdown("### Live Agent Feed")
-                chat = gr.Textbox(
-                    value="",
-                    lines=22,
-                    max_lines=40,
-                    interactive=False,
-                    show_label=False,
-                    elem_classes=["aegis-chat"],
+                    with gr.TabItem("Radar Network"):
+                        gr.HTML('<h3>GLOBAL DETECTION GRID</h3>')
+                        gr.Checkbox(label="Long-range early warning (2000km)", value=True)
+                        gr.Checkbox(label="Medium-range tracking (400km)", value=True)
+                        gr.Checkbox(label="Short-range fire control (100km)", value=True)
+                        gr.HTML(
+                            '<div style="margin-top:10px;color:#00d4ff;font-size:11px;letter-spacing:1px;">'
+                            'LIVE DETECTION GRID ACTIVE</div>'
+                            '<div style="color:#6b7280;font-size:10px;margin-top:4px;">'
+                            'Active contacts updated in real-time on the radar scope.</div>'
+                        )
+
+                    with gr.TabItem("Arsenal"):
+                        gr.HTML('<h3>DEFENSE INVENTORY</h3>')
+                        arsenal_html = gr.HTML(render_arsenal(initial_inventory))
+                        gr.Button("Reload All (refresh inventory display)")
+
+            # ---- Main viewport (center) ----
+            with gr.Column(scale=3):
+                with gr.Tabs():
+                    with gr.TabItem("Live Map"):
+                        map_html = gr.HTML(
+                            value=_iframe(
+                                build_pakistan_map(inventory=initial_inventory),
+                                height=540, elem_id="aegis-map-frame",
+                            ),
+                        )
+                    with gr.TabItem("3D Engagement"):
+                        gr.HTML(
+                            value=_iframe(MISSILE_HTML, height=540, elem_id="aegis-3d-frame"),
+                        )
+                    with gr.TabItem("Radar Scope"):
+                        gr.HTML(
+                            value=_iframe(RADAR_HTML, height=540, elem_id="aegis-radar-frame"),
+                        )
+
+            # ---- Right sidebar: Agent stream ----
+            with gr.Column(scale=0, min_width=340, elem_classes=["aegis-stream"]):
+                gr.HTML(
+                    '<div class="aegis-stream-title">'
+                    '<span class="dot"></span>LIVE TRANSMISSION'
+                    '</div>'
                 )
-                gr.Markdown("### Active Threats")
-                threat_table = gr.Dataframe(
-                    headers=["ID", "Class", "Dist (km)", "Alt (m)", "Spd (km/h)", "Traj"],
-                    datatype=["str", "str", "number", "number", "number", "str"],
-                    interactive=False,
-                    wrap=True,
-                )
+                feed_html = gr.HTML(value="", elem_id="aegis-agent-feed")
 
-            with gr.Column(scale=1):
-                gr.Markdown("### Radar")
-                gr.HTML(_iframe(RADAR_HTML, height=320))
-                gr.Markdown("### 3D Engagement")
-                gr.HTML(_iframe(MISSILE_HTML, height=320))
-                gr.Markdown("### Dashboard")
-                gr.HTML(_iframe(DASHBOARD_HTML, height=320))
+        # ---- Bottom status bar ----
+        status_bar_html = gr.HTML(
+            value=render_status_bar(
+                {"detected": 0, "neutralized": 0, "leaked": 0, "cost": 0, "inventory": initial_inventory}
+            ),
+            elem_classes=["aegis-status-bar"],
+        )
 
-        single_btn.click(
-            handle_single,
-            inputs=[city],
-            outputs=[chat, threat_table, status],
+        # ---- Wiring ----
+        # FAB toggles console column visibility.
+        def _toggle_console(open_):
+            now_open = not bool(open_)
+            return now_open, gr.update(visible=now_open)
+        fab.click(_toggle_console, inputs=[console_open], outputs=[console_open, console_col])
+
+        # Launch handlers — both routed through handle_launch with a swarm flag.
+        launch_btn.click(
+            lambda t, l, s, h: (yield from handle_launch(t, l, s, False, h)),
+            inputs=[threat_dd, target_dd, speed_slider, history_state],
+            outputs=[feed_html, map_html, bus, nav, status_bar_html, arsenal_html, history_html, history_state],
         )
         swarm_btn.click(
-            handle_swarm,
-            inputs=[city],
-            outputs=[chat, threat_table, status],
+            lambda t, l, s, h: (yield from handle_launch(t, l, s, True, h)),
+            inputs=[threat_dd, target_dd, speed_slider, history_state],
+            outputs=[feed_html, map_html, bus, nav, status_bar_html, arsenal_html, history_html, history_state],
         )
+
         reset_btn.click(
             handle_reset,
-            inputs=[],
-            outputs=[chat, threat_table, status],
+            inputs=[history_state],
+            outputs=[feed_html, map_html, bus, nav, status_bar_html, arsenal_html, history_html, history_state],
         )
+
+        # Boot dispatcher JS once on load.
+        demo.load(fn=None, inputs=None, outputs=None, js=DISPATCHER_JS)
 
     return demo
 
@@ -309,9 +969,10 @@ def build_app() -> gr.Blocks:
 def main():
     app = build_app()
     share = os.getenv("AEGIS_SHARE", "1") not in {"0", "false", "False"}
-    app.queue().launch(
+    app.launch(
         share=share,
         allowed_paths=[str(TEMPLATES_DIR)],
+        show_error=True,
     )
 
 
