@@ -51,7 +51,7 @@ File: src/ui/templates/radar.html
 Spec: Rotating green CSS sweep, blip dots for threats, dark theme
 
 ### CLAUDE CODE — Building threat generator + pipeline
-Status: In progress (core engine built)
+Status: Complete
 File: src/core/threat_generator.py and src/core/pipeline.py
 Spec: 10 threat types, LangGraph parallel pipeline
 
@@ -64,6 +64,7 @@ Spec: Each agent uses GPT-4o, returns valid JSON
 (Each AI appends here when finishing a task)
 - 2026-05-09: CLAUDE CODE - Built complete folder structure, initialized core simulation engine files (`config.py`, `threat_generator.py`, `defense_systems.py`, `weather.py`, `app.py`, `requirements.txt`, `.env.example`). Verified no import errors.
 - 2026-05-09: [ANTIGRAVITY] UI complete
+- 2026-05-09: [CLAUDE CODE] Core complete — built `src/core/pipeline.py` (LangGraph StateGraph with `Send()` fan-out for radar + intercept, weather/tactical/assessor nodes, defensive sync-or-async agent dispatch with stub fallbacks so the graph runs even before `src/agents/*` is shipped, public `run_defense_pipeline()` and `stream_defense_pipeline()` APIs); rewrote `app.py` as a Gradio Blocks command center (city dropdown, single + swarm buttons, streaming agent feed, threats dataframe, three iframes for radar/missile_3d/dashboard, `share=True`); expanded `requirements.txt` (gradio, langgraph, langchain-core, langchain-openai, openai, folium, python-dotenv).
 
 ## BLOCKERS
 (List any cross-zone dependencies here)
