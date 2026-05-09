@@ -213,6 +213,17 @@ class BulletproofPipelineTests(unittest.TestCase):
         self.assertIn("DEFENSE RECOMMENDATION", html)
         self.assertNotIn("no viable assignment", html.lower())
 
+    def test_handle_defense_no_threat_error(self):
+        app = self._app
+        out = None
+        for duo in app.handle_defense(None, None):
+            out = duo
+            break
+        self.assertIsNotNone(out)
+        html = out[0]
+        self.assertIn("NO THREAT DETECTED", html)
+        self.assertNotIn("DEFENSE RECOMMENDATION", html)
+
     def test_gradio_http_smoke(self):
         import time
         import urllib.error

@@ -445,6 +445,26 @@ DEFENSE_STATUS_SCOPED_CSS = """
   border-color: #1f2937;
 }
 .aegis-threat-banner.idle .label { color: #6b7280; }
+.aegis-defense-error {
+  border: 1px solid #ff0033;
+  background: rgba(255,0,51,0.08);
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin-top: 4px;
+}
+.aegis-defense-error-title {
+  font-family: 'Orbitron', ui-sans-serif, sans-serif;
+  color: #ff0033;
+  font-size: 14px;
+  letter-spacing: 2px;
+  font-weight: 800;
+  margin-bottom: 8px;
+}
+.aegis-defense-error-body {
+  color: #e4e9f0;
+  font-size: 11px;
+  line-height: 1.55;
+}
 """
 
 # ---------------------------------------------------------------------------
@@ -1002,6 +1022,20 @@ def _defense_steps_html(done: list[str], current: str | None) -> str:
     return f'<div class="aegis-defense-status">{"".join(rows)}</div>'
 
 
+def _defense_no_threat_error_html() -> str:
+    """Shown when DEFENSE is run with no prior ATTACK / SWARM track."""
+    return (
+        '<div class="aegis-defense-error">'
+        '<div class="aegis-defense-error-title">NO THREAT DETECTED</div>'
+        '<div class="aegis-defense-error-body">'
+        "There is no inbound missile on scope. Launch a scenario from "
+        "<b>ATTACK MODE</b> (or <b>SWARM ATTACK</b>) first, then use "
+        "<b>ANALYZE & DEFEND</b> after a track appears."
+        "</div>"
+        "</div>"
+    )
+
+
 def _backup_weapon(primary_weapon: str) -> dict:
     """Pick a reasonable second-best weapon for the backup row."""
     pri = DEFENSE_SYSTEMS.get(primary_weapon, {})
@@ -1254,15 +1288,12 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
 def handle_defense(active_threat, pending_raw):
     """DEFENSE MODE: step animation + recommendation from attack-phase plan when available."""
     pending = pending_raw if isinstance(pending_raw, dict) else None
-    if not active_threat:
-        yield (
-            _defense_steps_html(
-                ["No active threat — launch an attack first from ATTACK MODE."],
-                None,
-            ),
-            gr.update(),
-        )
+    pending_threats = (pending or {}).get("threats") or []
+    if not active_threat and not pending_threats:
+        yield (_defense_no_threat_error_html(), gr.update())
         return
+
+    effective = active_threat if active_threat else pending_threats[0]
 
     steps = [
         "Initializing threat assessment...",
@@ -1285,13 +1316,13 @@ def handle_defense(active_threat, pending_raw):
     else:
         weather = get_weather()
         inventory = get_inventory()
-        severity = 9 if active_threat.get("threat_class") in {"icbm", "hypersonic", "ballistic"} else 6
+        severity = 9 if effective.get("threat_class") in {"icbm", "hypersonic", "ballistic"} else 6
         analyses = [{
-            "threat_id": active_threat.get("id"),
-            "threat_class": active_threat.get("threat_class"),
-            "classification": active_threat.get("threat_class"),
+            "threat_id": effective.get("id"),
+            "threat_class": effective.get("threat_class"),
+            "classification": effective.get("threat_class"),
             "severity": severity,
-            "time_to_impact_seconds": active_threat.get("eta_sec"),
+            "time_to_impact_seconds": effective.get("eta_sec"),
             "confidence": 0.9,
             "recommended_response_layer": "air defense",
             "reasoning": "Phase-2 defense-mode synthesised analysis (origin + class fixed by user).",
@@ -1303,7 +1334,7 @@ def handle_defense(active_threat, pending_raw):
             plan = {"assignments": [], "summary": f"agent error: {exc}"}
 
     yield (
-        _render_defense_recommendation(plan, active_threat),
+        _render_defense_recommendation(plan, effective),
         gr.update(),
     )
 
