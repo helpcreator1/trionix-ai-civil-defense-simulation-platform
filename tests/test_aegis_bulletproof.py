@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import warnings
 
 os.environ.setdefault("AEGIS_ADAPTER_QUIET", "1")
 
 import asyncio
 import re
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 # Baseline inventories (must match src/core/defense_systems.py)
@@ -40,13 +42,33 @@ def _patch_rng():
     )
 
 
+@contextmanager
+def _suppress_upstream_warnings():
+    """LangGraph serde, asyncio/Gradio pools, websockets — noisy until deps bump."""
+    with warnings.catch_warnings():
+        try:
+            from langchain_core._api.deprecation import (
+                LangChainPendingDeprecationWarning,
+            )
+
+            warnings.simplefilter(
+                "ignore", category=LangChainPendingDeprecationWarning
+            )
+        except ImportError:
+            pass
+        warnings.simplefilter("ignore", category=DeprecationWarning)
+        warnings.simplefilter("ignore", category=ResourceWarning)
+        yield
+
+
 class BulletproofPipelineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         _reset_defense_inventory()
-        import app  # noqa: F401 — installs adapters
+        with _suppress_upstream_warnings():
+            import app  # noqa: F401 — installs adapters
 
-        cls._app = app
+            cls._app = app
 
     def setUp(self):
         _reset_defense_inventory()
@@ -87,7 +109,8 @@ class BulletproofPipelineTests(unittest.TestCase):
                     if node == "battle_assessor":
                         assess_partial = partial
 
-        asyncio.run(collect())
+        with _suppress_upstream_warnings():
+            asyncio.run(collect())
 
         self.assertIsNotNone(tactical_partial)
         plan = tactical_partial.get("engagement_plan") or {}
@@ -114,10 +137,12 @@ class BulletproofPipelineTests(unittest.TestCase):
                 "Faisal Mosque (Islamabad)",
                 1.0,
                 [],
+                "",
             )
             last = None
-            for y in gen:
-                last = y
+            with _suppress_upstream_warnings():
+                for y in gen:
+                    last = y
         self.assertIsNotNone(last)
         feed_html = last[0]
         status_bar = last[4]
@@ -143,45 +168,50 @@ class BulletproofPipelineTests(unittest.TestCase):
         self.assertIsNotNone(threat)
         with patch("app.time.sleep", lambda *a, **k: None):
             final = None
-            for html in app.handle_defense(threat):
-                final = html
+            for duo in app.handle_defense(threat):
+                final = duo
         self.assertIsNotNone(final)
-        self.assertIn("DEFENSE RECOMMENDATION", final)
-        self.assertNotIn("no viable assignment", final.lower())
+        html = final[0]
+        self.assertIn("DEFENSE RECOMMENDATION", html)
+        self.assertNotIn("no viable assignment", html.lower())
 
     def test_gradio_http_smoke(self):
-        import os
         import time
         import urllib.error
         import urllib.request
 
-        os.environ["AEGIS_SHARE"] = "0"
-        app_mod = self._app
-        demo = app_mod.build_app()
-        try:
-            demo.launch(
-                server_name="127.0.0.1",
-                server_port=18769,
-                share=False,
-                inbrowser=False,
-                prevent_thread_lock=True,
-                show_error=False,
-                allowed_paths=[str(app_mod.TEMPLATES_DIR)],
-                quiet=True,
-            )
-            body = ""
-            for _ in range(60):
-                try:
-                    with urllib.request.urlopen("http://127.0.0.1:18769/", timeout=2) as resp:
-                        body = resp.read().decode("utf-8", errors="replace")
-                    if body and len(body) > 1000:
-                        break
-                except (urllib.error.URLError, TimeoutError, OSError):
-                    time.sleep(0.25)
-            self.assertIn("ATTACK MODE", body)
-            self.assertIn("DEFENSE MODE", body)
-        finally:
-            demo.close()
+        import gradio as gr
+
+        with _suppress_upstream_warnings():
+            os.environ["AEGIS_SHARE"] = "0"
+            app_mod = self._app
+            demo = app_mod.build_app()
+            try:
+                demo.launch(
+                    server_name="127.0.0.1",
+                    server_port=18769,
+                    share=False,
+                    inbrowser=False,
+                    prevent_thread_lock=True,
+                    show_error=False,
+                    allowed_paths=[str(app_mod.TEMPLATES_DIR)],
+                    quiet=True,
+                    css=app_mod.CSS,
+                    theme=gr.themes.Base(),
+                )
+                body = ""
+                for _ in range(60):
+                    try:
+                        with urllib.request.urlopen("http://127.0.0.1:18769/", timeout=2) as resp:
+                            body = resp.read().decode("utf-8", errors="replace")
+                        if body and len(body) > 1000:
+                            break
+                    except (urllib.error.URLError, TimeoutError, OSError):
+                        time.sleep(0.25)
+                self.assertIn("ATTACK MODE", body)
+                self.assertIn("DEFENSE MODE", body)
+            finally:
+                demo.close()
 
 
 if __name__ == "__main__":

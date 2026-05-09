@@ -38,7 +38,7 @@ from src.core.locations import (
 from src.core.pipeline import stream_defense_pipeline
 from src.core.threat_generator import THREAT_CLASSES, generate_swarm, generate_threat
 from src.core.weather import get_weather
-from src.ui.map_builder import animate_threat_path, build_pakistan_map
+from src.ui.map_builder import build_client_trajectory_map_html, build_pakistan_map
 
 # ---------------------------------------------------------------------------
 # Bootstrap: install agent schema adapters
@@ -192,9 +192,11 @@ body, .gradio-container, .gradio-container * { font-family: 'JetBrains Mono', mo
   border-left: 1px solid var(--aegis-border);
   padding: 10px 12px !important;
   min-width: 320px !important;
+  min-height: 420px;
   height: calc(100vh - 200px);
   overflow-y: auto;
 }
+#aegis-agent-feed { min-height: 360px; }
 .aegis-stream-title {
   font-family: 'Orbitron', sans-serif; letter-spacing: 2px;
   color: var(--aegis-red); font-size: 12px; font-weight: 700;
@@ -305,6 +307,12 @@ body, .gradio-container, .gradio-container * { font-family: 'JetBrains Mono', mo
 .defense-result .ok  { color: var(--aegis-green); font-weight: 700; }
 .defense-result .alt { color: var(--aegis-amber); }
 .defense-result .action-buttons { margin-top: 12px; display: flex; gap: 10px; }
+.aegis-missile-intercepted {
+  font-family: 'Orbitron', sans-serif; letter-spacing: 2px; font-size: 14px; font-weight: 800;
+  color: var(--aegis-green); text-shadow: 0 0 14px rgba(0,255,65,0.7);
+  border: 1px solid var(--aegis-green); border-radius: 4px; padding: 10px 12px; margin-bottom: 12px;
+  background: rgba(0,40,20,0.45); animation: aegis-fade-in 0.5s ease-out;
+}
 .defense-result .btn-primary {
   background: linear-gradient(135deg, #00ff41, #00b82a); color: #0a0e14;
   padding: 10px 16px; border: none; font-family: 'Orbitron', sans-serif;
@@ -661,7 +669,16 @@ def _run_pipeline_sync(threats: list[dict]):
             loop.run_until_complete(agen.aclose())
         except (RuntimeError, GeneratorExit, StopAsyncIteration):
             pass
+        try:
+            pending = asyncio.all_tasks(loop)
+            if pending:
+                for t in pending:
+                    t.cancel()
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        except (RuntimeError, asyncio.CancelledError):
+            pass
         loop.close()
+        asyncio.set_event_loop(None)
 
 
 # ---------------------------------------------------------------------------
@@ -678,30 +695,71 @@ def _bus_payload(commands: list[dict]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _build_threats_for_launch(threat_label: str, target_label: str, speed_mult: float, swarm: bool) -> list[dict]:
+def _build_threats_for_launch(
+    threat_label: str,
+    target_label: str,
+    speed_mult: float,
+    swarm: bool,
+    *,
+    origin_country: str | None = None,
+    origin_loc: str | None = None,
+) -> list[dict]:
     threat_class = THREAT_LABEL_TO_CLASS.get(threat_label, "drone")
     target_name = LOCATION_LABEL_TO_NAME.get(target_label) if target_label else None
     if not target_name:
-        # Fallback: pick a random location.
         target_loc = random.choice(PAKISTAN_LOCATIONS)
     else:
         target_loc = find_location(target_name) or random.choice(PAKISTAN_LOCATIONS)
 
+    fixed_origin: tuple[float, float] | None = None
+    origin_meta: tuple[str, str] | None = None
+    if origin_country and origin_loc:
+        o = origin_get_coordinates(origin_country, origin_loc)
+        if o:
+            fixed_origin = (float(o[0]), float(o[1]))
+            origin_meta = (origin_country, origin_loc)
+
     if swarm:
-        # 20 mixed threats fanning across 5 cities so the map looks alive.
         targets = random.sample(PAKISTAN_LOCATIONS, k=min(20, len(PAKISTAN_LOCATIONS)))
+        rng_master = random.Random(42)
+        if fixed_origin is None:
+            ref = targets[0]
+            lat0, lng0, _, _ = compute_origin(
+                ref["lat"], ref["lng"], threat_class, rng=rng_master,
+            )
+            fixed_origin = (lat0, lng0)
+            origin_meta = ("corridor", "auto-axis")
         rng = random.Random()
-        out = []
+        out: list[dict] = []
+        from src.ui.map_builder import calculate_bearing, haversine
+
         for i, tgt in enumerate(targets):
             t = generate_threat()
-            # Bias half to the menu pick, half random (visual variety).
             if i % 2 == 0:
                 t["threat_class"] = threat_class
                 specs = THREAT_CLASSES.get(threat_class, {})
                 if specs:
                     t["speed_kmh"] = random.uniform(*specs["speed_kmh"])
                     t["altitude_m"] = random.uniform(*specs["alt_m"])
-            t = _enrich_threat(t, tgt, speed_mult=speed_mult, rng=rng)
+            rng_i = random.Random(401 + i * 17)
+            lat0, lng0 = fixed_origin
+            t = dict(t)
+            t["origin_lat"] = lat0 + rng_i.uniform(-0.06, 0.06)
+            t["origin_lng"] = lng0 + rng_i.uniform(-0.06, 0.06)
+            t["target_name"] = tgt["name"]
+            t["target_city"] = tgt.get("city")
+            t["target_lat"] = tgt["lat"]
+            t["target_lng"] = tgt["lng"]
+            if origin_meta:
+                t["origin_country"] = origin_meta[0]
+                t["origin_name"] = origin_meta[1]
+            t["speed_kmh"] = float(t.get("speed_kmh", 0)) * float(speed_mult or 1.0)
+            t["distance_km"] = haversine(
+                t["origin_lat"], t["origin_lng"], tgt["lat"], tgt["lng"],
+            )
+            t["bearing_to_target_deg"] = calculate_bearing(
+                t["origin_lat"], t["origin_lng"], tgt["lat"], tgt["lng"],
+            )
             out.append(t)
         return out
 
@@ -710,7 +768,7 @@ def _build_threats_for_launch(threat_label: str, target_label: str, speed_mult: 
     t["threat_class"] = threat_class
     specs = THREAT_CLASSES.get(threat_class, {})
     if specs:
-        t["speed_kmh"]  = random.uniform(*specs["speed_kmh"])
+        t["speed_kmh"] = random.uniform(*specs["speed_kmh"])
         t["altitude_m"] = random.uniform(*specs["alt_m"])
     return [_enrich_threat(t, target_loc, speed_mult=speed_mult)]
 
@@ -815,7 +873,7 @@ def _render_defense_recommendation(plan: dict, active: dict | None) -> str:
     primary = assignments[0]
     weapon = primary.get("weapon", "iron_dome")
     specs = DEFENSE_SYSTEMS.get(weapon, {})
-    kp = primary.get("predicted_kill_probability") or specs.get("kill_rate") or 0.0
+    kp = float(primary.get("predicted_kill_probability") or specs.get("kill_rate") or 0.0)
     cost = primary.get("estimated_cost_usd") or specs.get("cost") or 0
     intercept_alt_km = round((specs.get("alt_m", 0) or 0) / 1000, 1)
     intercept_range = primary.get("intercept_range_km") or "—"
@@ -825,15 +883,38 @@ def _render_defense_recommendation(plan: dict, active: dict | None) -> str:
     threat_label = (active or {}).get("threat_class", "?")
     target_label = (active or {}).get("target_name", "?")
     rationale = primary.get("rationale") or plan.get("summary") or ""
+    tid_e = html_lib.escape(str((active or {}).get("id") or ""), quote=True)
+    ok_banner = ""
+    if kp >= 0.45:
+        ok_banner = (
+            '<div class="aegis-missile-intercepted">'
+            "MISSILE INTERCEPTED — firing solution committed"
+            "</div>"
+        )
+    btn_fire = (
+        f'<button type="button" class="btn-primary" data-aegis-tid="{tid_e}" data-aegis-out="intercept" '
+        'onclick="(function(el){var t=window.parent.document.querySelector(\'#aegis-bus textarea\');if(!t)return;'
+        't.value=JSON.stringify({seq:Date.now()*1000000,commands:[{action:\'aegis_trajectory_outcome\','
+        'payload:{threat_id:el.dataset.aegisTid,outcome:el.dataset.aegisOut}}]});})(this)">'
+        "LAUNCH INTERCEPTOR</button>"
+    )
+    btn_impact = (
+        f'<button type="button" class="btn-secondary" data-aegis-tid="{tid_e}" data-aegis-out="impact" '
+        'onclick="(function(el){var t=window.parent.document.querySelector(\'#aegis-bus textarea\');if(!t)return;'
+        't.value=JSON.stringify({seq:Date.now()*1000000,commands:[{action:\'aegis_trajectory_outcome\','
+        'payload:{threat_id:el.dataset.aegisTid,outcome:el.dataset.aegisOut}}]});})(this)">'
+        "STAND DOWN</button>"
+    )
 
     return (
         '<div class="defense-result">'
+        f"{ok_banner}"
         '<h3>DEFENSE RECOMMENDATION</h3>'
         '<table>'
         f'<tr><td>Threat:</td><td>{html_lib.escape(str(threat_label))} -> '
         f'{html_lib.escape(str(target_label))}</td></tr>'
         f'<tr><td>Optimal Weapon:</td><td><b>{html_lib.escape(weapon.upper().replace("_", " "))}</b></td></tr>'
-        f'<tr><td>Kill Probability:</td><td><span class="ok">{float(kp) * 100:.1f}%</span></td></tr>'
+        f'<tr><td>Kill Probability:</td><td><span class="ok">{kp * 100:.1f}%</span></td></tr>'
         f'<tr><td>Cost / shot:</td><td>${int(cost):,}</td></tr>'
         f'<tr><td>Intercept Range:</td><td>{intercept_range} km</td></tr>'
         f'<tr><td>Intercept Altitude:</td><td>{intercept_alt_km} km (max ceiling)</td></tr>'
@@ -843,8 +924,7 @@ def _render_defense_recommendation(plan: dict, active: dict | None) -> str:
         '</table>'
         f'<div style="margin-top:8px; color:#9ca3af; font-style:italic;">{html_lib.escape(str(rationale))[:240]}</div>'
         '<div class="action-buttons">'
-        '<button class="btn-primary" onclick="alert(\'Interceptor launched (demo)\')">LAUNCH INTERCEPTOR</button>'
-        '<button class="btn-secondary" onclick="alert(\'Standing down\')">STAND DOWN</button>'
+        f"{btn_fire}{btn_impact}"
         '</div>'
         '</div>'
     )
@@ -888,9 +968,9 @@ def _build_attack_threat(threat_label: str, origin_country: str, origin_loc: str
     return t
 
 
-def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_mult, history):
-    """ATTACK MODE handler. Yields slow-mo trajectory frames, then runs the
-    LangGraph pipeline and streams agent cards / status updates."""
+def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_mult, history, feed_accum):
+    """ATTACK MODE: client-side Leaflet trajectory (no iframe flicker), then pipeline."""
+    pri = feed_accum or ""
     threat = _build_attack_threat(threat_label, origin_country, origin_loc, target_label,
                                   float(speed_mult or 1.0))
     inventory = get_inventory()
@@ -903,16 +983,18 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
             '<div class="body">No origin selected — pick a country AND a launch site.</div>'
             '</div>'
         )
+        feed_out = err_html + pri
         nav = render_top_nav("DEFCON-3", "amber")
         status_bar = render_status_bar({"detected": 0, "neutralized": 0, "leaked": 0,
                                         "cost": 0, "inventory": inventory})
         map_html_idle = _iframe(build_pakistan_map(inventory=inventory),
                                 height=540, elem_id="aegis-map-frame")
         yield (
-            err_html, map_html_idle, _bus_payload([]), nav, status_bar,
+            feed_out, map_html_idle, _bus_payload([]), nav, status_bar,
             render_arsenal(inventory), render_threat_history(history or []),
             history or [], None,
             render_active_threat_banner(None),
+            feed_out,
         )
         return
 
@@ -923,7 +1005,7 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
     leaked = 0
     total_cost = 0
 
-    # Initial transmission card
+    # Initial transmission card (prepend — accumulate with prior log)
     intro = (
         '<div class="agent-card" style="border-left-color:#ffb800;">'
         '<div class="head"><span class="badge" style="color:#ffb800;border:1px solid #ffb80055;">'
@@ -937,7 +1019,7 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
         f' ({html_lib.escape(threat.get("target_city") or "")})'
         '</div></div>'
     )
-    feed_html = intro
+    feed_html = intro + pri
     nav = render_top_nav("DEFCON-2", "red")
     status_bar = render_status_bar({"detected": detected, "neutralized": 0, "leaked": 0,
                                     "cost": 0, "inventory": inventory})
@@ -946,33 +1028,28 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
                         "target_name": threat["target_name"], "ts": _ts()})
     new_history = new_history[-20:]
 
-    # Push initial bus dispatch (3D launch + radar contact) on frame 0.
     bus = _bus_payload(_initial_bus_commands(threats))
 
-    # ---- Slow-mo trajectory animation ----
-    n_frames = 20
-    duration = 8.0
-    frames = animate_threat_path(
-        threat["origin_lat"], threat["origin_lng"],
-        threat["target_lat"], threat["target_lng"],
-        threat["threat_class"], total_duration_sec=duration, n_frames=n_frames,
+    traj_html = build_client_trajectory_map_html(
+        threat["origin_lat"],
+        threat["origin_lng"],
+        threat["target_lat"],
+        threat["target_lng"],
+        threat["threat_class"],
+        str(threat.get("id", "")),
         inventory=inventory,
     )
-    frame_delay = duration / max(1, n_frames - 1)
-    for i, frame in enumerate(frames):
-        map_html = _iframe(frame, height=540, elem_id="aegis-map-frame")
-        yield (
-            feed_html, map_html, bus, nav, status_bar,
-            render_arsenal(inventory), render_threat_history(new_history),
-            new_history, threat,
-            render_active_threat_banner(threat),
-        )
-        # Subsequent frames don't need to re-send the bus burst.
-        bus = _bus_payload([])
-        if i < len(frames) - 1:
-            time.sleep(frame_delay)
+    map_html = _iframe(traj_html, height=540, elem_id="aegis-map-frame")
+    yield (
+        feed_html, map_html, bus, nav, status_bar,
+        render_arsenal(inventory), render_threat_history(new_history),
+        new_history, threat,
+        render_active_threat_banner(threat),
+        feed_html,
+    )
+    bus = _bus_payload([])
 
-    # ---- Run the actual pipeline (agent cards + status updates) ----
+    # ---- Run the LangGraph pipeline (no per-frame map reload) ----
     pending_cmds: list[dict] = []
     intercept_records: list[dict] = []
     for node, partial in _run_pipeline_sync(threats):
@@ -993,8 +1070,16 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
                     })
                 if r.get("success"):
                     pending_cmds.append({"action": "remove_contact", "payload": {"id": tid}})
+                    pending_cmds.append({
+                        "action": "aegis_trajectory_outcome",
+                        "payload": {"threat_id": tid, "outcome": "intercept"},
+                    })
                     neutralized += 1
                 else:
+                    pending_cmds.append({
+                        "action": "aegis_trajectory_outcome",
+                        "payload": {"threat_id": tid, "outcome": "impact"},
+                    })
                     leaked += 1
                 total_cost += int(r.get("cost", 0) or 0)
                 inventory = get_inventory()
@@ -1014,15 +1099,14 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
         status_bar = render_status_bar({"detected": detected, "neutralized": neutralized,
                                         "leaked": leaked, "cost": total_cost,
                                         "inventory": inventory})
-        # Keep the current animated map frame static during pipeline streaming.
         yield (
             feed_html, map_html, bus, nav, status_bar,
             render_arsenal(inventory), render_threat_history(new_history),
             new_history, threat,
             render_active_threat_banner(threat),
+            feed_html,
         )
 
-    # Final outcome map (intercept/impact markers).
     map_html = _iframe(
         build_pakistan_map(threats=threats, intercepts=intercept_records, inventory=inventory),
         height=540, elem_id="aegis-map-frame",
@@ -1035,16 +1119,19 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
         render_arsenal(inventory), render_threat_history(new_history),
         new_history, threat,
         render_active_threat_banner(threat),
+        feed_html,
     )
 
 
 def handle_defense(active_threat):
-    """DEFENSE MODE handler. Yields step-by-step calculation lines, then a
-    final defense recommendation card built from tactical_commander output."""
+    """DEFENSE MODE: step animation, tactical plan, optional bus command for map player."""
     if not active_threat:
-        yield _defense_steps_html(
-            ["No active threat — launch an attack first from ATTACK MODE."],
-            None,
+        yield (
+            _defense_steps_html(
+                ["No active threat — launch an attack first from ATTACK MODE."],
+                None,
+            ),
+            gr.update(),
         )
         return
 
@@ -1057,13 +1144,11 @@ def handle_defense(active_threat):
     ]
     done: list[str] = []
     for step in steps:
-        yield _defense_steps_html(done, step)
+        yield (_defense_steps_html(done, step), gr.update())
         time.sleep(0.8)
         done.append(step)
-        yield _defense_steps_html(done, None)
+        yield (_defense_steps_html(done, None), gr.update())
 
-    # Now actually call the tactical commander (via the adapter, so we get
-    # the normalized {"assignments": [...]} shape).
     weather = get_weather()
     inventory = get_inventory()
     severity = 9 if active_threat.get("threat_class") in {"icbm", "hypersonic", "ballistic"} else 6
@@ -1083,10 +1168,39 @@ def handle_defense(active_threat):
     except Exception as exc:
         plan = {"assignments": [], "summary": f"agent error: {exc}"}
 
-    yield _render_defense_recommendation(plan, active_threat)
+    assigns = (plan or {}).get("assignments") or []
+    bus_cmds: list[dict] = []
+    if assigns:
+        kp0 = assigns[0].get("predicted_kill_probability")
+        if kp0 is None:
+            wpn = assigns[0].get("weapon", "iron_dome")
+            kp0 = DEFENSE_SYSTEMS.get(wpn, {}).get("kill_rate", 0.0)
+        if float(kp0 or 0) >= 0.45:
+            bus_cmds.append({
+                "action": "aegis_trajectory_outcome",
+                "payload": {
+                    "threat_id": str(active_threat.get("id") or ""),
+                    "outcome": "intercept",
+                },
+            })
+
+    yield (
+        _render_defense_recommendation(plan, active_threat),
+        _bus_payload(bus_cmds) if bus_cmds else gr.update(),
+    )
 
 
-def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
+def handle_launch(
+    threat_label,
+    target_label,
+    speed_mult,
+    swarm_mode,
+    history,
+    origin_country,
+    origin_loc,
+    feed_accum,
+):
+    pri = feed_accum or ""
     # region agent log
     _debug_log(
         "pre-audit",
@@ -1099,10 +1213,18 @@ def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
             "speed_mult": speed_mult,
             "swarm_mode": swarm_mode,
             "history_len": len(history or []),
+            "origin_set": bool(origin_country and origin_loc),
         },
     )
     # endregion
-    threats = _build_threats_for_launch(threat_label, target_label, float(speed_mult or 1.0), bool(swarm_mode))
+    threats = _build_threats_for_launch(
+        threat_label,
+        target_label,
+        float(speed_mult or 1.0),
+        bool(swarm_mode),
+        origin_country=origin_country or None,
+        origin_loc=origin_loc or None,
+    )
     threats_by_id = {t["id"]: t for t in threats}
     # region agent log
     _debug_log(
@@ -1126,7 +1248,7 @@ def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
     leaked = 0
     total_cost = 0
     inventory = get_inventory()
-    feed_html = ""
+    feed_html = pri
 
     # Initial agent card
     intro = (
@@ -1141,7 +1263,7 @@ def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
         f'  </div>'
         f'</div>'
     )
-    feed_html += intro
+    feed_html = intro + feed_html
 
     # Initial bus dispatch (3D + radar)
     bus = _bus_payload(_initial_bus_commands(threats))
@@ -1179,6 +1301,7 @@ def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
         feed_html, map_html, bus, nav, status_bar,
         render_arsenal(inventory), render_threat_history(new_history),
         new_history,
+        feed_html,
     )
 
     # Stream pipeline
@@ -1257,6 +1380,7 @@ def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
             feed_html, map_html, bus, nav, status_bar,
             render_arsenal(inventory), render_threat_history(new_history),
             new_history,
+            feed_html,
         )
 
     # Final pass — re-render map with intercept outcomes and update DEFCON
@@ -1289,6 +1413,7 @@ def handle_launch(threat_label, target_label, speed_mult, swarm_mode, history):
         feed_html, map_html, bus, nav, status_bar,
         render_arsenal(inventory), render_threat_history(new_history),
         new_history,
+        feed_html,
     )
 
 
@@ -1303,7 +1428,13 @@ def handle_reset(history):
         render_arsenal(inventory),
         render_threat_history(history or []),
         history or [],
+        "",
     )
+
+
+def handle_start_feed():
+    """Clear accumulated LIVE TRANSMISSION log (explicit operator ack)."""
+    return "", ""
 
 
 # ---------------------------------------------------------------------------
@@ -1352,23 +1483,34 @@ DISPATCHER_JS = r"""
 def build_app() -> gr.Blocks:
     initial_inventory = get_inventory()
 
-    with gr.Blocks(title="AI AEGIS Command Center", css=CSS, theme=gr.themes.Base()) as demo:
+    with gr.Blocks(title="AI AEGIS Command Center") as demo:
         # Top nav (live-updated by handlers)
         nav = gr.HTML(value=render_top_nav(), elem_id="aegis-nav")
+
+        gr.HTML(
+            '<div id="aegis-console-hint" style="font-size:11px;color:#9ca3af;padding:6px 14px;'
+            'border-bottom:1px solid #1f2937;background:rgba(19,24,32,0.65);">'
+            '<span style="color:#00ff41;font-weight:600;">LEFT PANEL</span>: '
+            '<span style="color:#00d4ff;">ATTACK MODE</span> (launch) and '
+            '<span style="color:#ffb800;">DEFENSE MODE</span> (recommendation) — '
+            'toggle with <span style="color:#00ff41;">CMD</span> or key '
+            '<span style="border:1px solid #374151;padding:0 5px;border-radius:3px;">C</span>.</div>'
+        )
 
         # Floating command console toggle FAB
         fab = gr.Button("CMD", elem_id="aegis-console-toggle")
 
-        # State
-        console_open = gr.State(False)
+        # State (console starts open so Attack/Defense tabs are visible immediately)
+        console_open = gr.State(True)
         history_state = gr.State([])
         active_threat_state = gr.State(None)
+        feed_accum_state = gr.State("")
         # Hidden bus
         bus = gr.Textbox(value="", elem_id="aegis-bus", visible=True)
 
         with gr.Row():
             # ---- Command Console (left, collapsible) ----
-            with gr.Column(visible=False, scale=0, min_width=380, elem_classes=["aegis-console"]) as console_col:
+            with gr.Column(visible=True, scale=0, min_width=380, elem_classes=["aegis-console"]) as console_col:
                 with gr.Tabs():
                     with gr.TabItem("ATTACK MODE"):
                         gr.HTML('<h3>SIMULATE INCOMING THREAT</h3>')
@@ -1461,10 +1603,16 @@ def build_app() -> gr.Blocks:
 
             # ---- Right sidebar: Agent stream ----
             with gr.Column(scale=0, min_width=340, elem_classes=["aegis-stream"]):
+                with gr.Row():
+                    gr.HTML(
+                        '<div class="aegis-stream-title" style="flex:1;margin-bottom:0;">'
+                        '<span class="dot"></span>LIVE TRANSMISSION'
+                        "</div>"
+                    )
+                    start_now_btn = gr.Button("START NOW", scale=0)
                 gr.HTML(
-                    '<div class="aegis-stream-title">'
-                    '<span class="dot"></span>LIVE TRANSMISSION'
-                    '</div>'
+                    '<div style="font-size:10px;color:#6b7280;margin:0 0 8px 0;">'
+                    "Feed persists across launches — click START NOW to clear.</div>"
                 )
                 feed_html = gr.HTML(value="", elem_id="aegis-agent-feed")
 
@@ -1492,31 +1640,54 @@ def build_app() -> gr.Blocks:
         # ATTACK MODE — slow-mo trajectory + pipeline stream.
         launch_btn.click(
             handle_attack,
-            inputs=[threat_dd, country_dd, origin_loc_dd, target_dd, speed_slider, history_state],
-            outputs=[feed_html, map_html, bus, nav, status_bar_html,
-                     arsenal_html, history_html, history_state,
-                     active_threat_state, defense_banner],
+            inputs=[
+                threat_dd, country_dd, origin_loc_dd, target_dd, speed_slider,
+                history_state, feed_accum_state,
+            ],
+            outputs=[
+                feed_html, map_html, bus, nav, status_bar_html,
+                arsenal_html, history_html, history_state,
+                active_threat_state, defense_banner, feed_accum_state,
+            ],
             concurrency_limit=1,
         )
-        # SWARM ATTACK — keep legacy handler (random origins, 20 threats).
+
+        def _swarm_go(threat, tgt, spd, hist, country, oloc, f_acc):
+            yield from handle_launch(threat, tgt, spd, True, hist, country, oloc, f_acc)
+
         swarm_btn.click(
-            lambda t, l, s, h: (yield from handle_launch(t, l, s, True, h)),
-            inputs=[threat_dd, target_dd, speed_slider, history_state],
-            outputs=[feed_html, map_html, bus, nav, status_bar_html, arsenal_html, history_html, history_state],
+            _swarm_go,
+            inputs=[
+                threat_dd, target_dd, speed_slider, history_state,
+                country_dd, origin_loc_dd, feed_accum_state,
+            ],
+            outputs=[
+                feed_html, map_html, bus, nav, status_bar_html,
+                arsenal_html, history_html, history_state, feed_accum_state,
+            ],
             concurrency_limit=1,
         )
 
         reset_btn.click(
             handle_reset,
             inputs=[history_state],
-            outputs=[feed_html, map_html, bus, nav, status_bar_html, arsenal_html, history_html, history_state],
+            outputs=[
+                feed_html, map_html, bus, nav, status_bar_html,
+                arsenal_html, history_html, history_state, feed_accum_state,
+            ],
+        )
+
+        start_now_btn.click(
+            handle_start_feed,
+            inputs=[],
+            outputs=[feed_html, feed_accum_state],
         )
 
         # DEFENSE MODE — animated calculation steps then recommendation card.
         defend_btn.click(
             handle_defense,
             inputs=[active_threat_state],
-            outputs=[defense_status],
+            outputs=[defense_status, bus],
             concurrency_limit=1,
         )
 
@@ -1533,6 +1704,8 @@ def main():
         share=share,
         allowed_paths=[str(TEMPLATES_DIR)],
         show_error=True,
+        css=CSS,
+        theme=gr.themes.Base(),
     )
 
 

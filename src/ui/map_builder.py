@@ -1,12 +1,14 @@
 """Folium tactical map builder: dark theme, Pakistan border, defense batteries,
 animated AntPath threat trajectories, intercept/impact markers, legend.
 
-Also provides ``animate_threat_path`` which yields a sequence of full-map HTML
-strings for slow-motion frame-by-frame trajectory animation in Gradio.
+Also provides ``animate_threat_path`` (legacy Folium frames) and
+``build_client_trajectory_map_html`` for a single Leaflet iframe with
+client-side RAF animation and zoom-aware arrows.
 """
 
 from __future__ import annotations
 
+import json
 import math
 from typing import Optional
 
@@ -31,52 +33,43 @@ BG_PANEL      = "rgba(10,14,20,0.85)"
 
 
 # ---------------------------------------------------------------------------
-# Simplified Pakistan border (clockwise, ~38 points)
+# Simplified Pakistan border (clockwise, Natural Earth-style coordinates).
 # ---------------------------------------------------------------------------
 
 PAKISTAN_BORDER: list[tuple[float, float]] = [
-    # Northern tip / Wakhan
-    (37.05, 74.90),
-    (36.80, 75.50),
-    (36.40, 76.10),
-    (35.90, 76.80),
-    (35.40, 76.90),
-    (34.80, 76.40),
-    (34.10, 75.30),
-    (33.40, 74.30),
-    (32.70, 74.70),
-    (32.10, 74.65),
-    (31.30, 74.65),
-    # East border (with India)
-    (30.40, 74.50),
-    (29.50, 73.70),
-    (28.60, 72.10),
-    (27.70, 71.10),
-    (26.50, 70.30),
-    (25.30, 69.80),
-    (24.40, 68.90),
-    (23.80, 68.20),
-    # South coast (Arabian Sea)
-    (24.10, 67.20),
-    (24.80, 66.40),
-    (25.10, 64.60),
-    (25.20, 63.10),
-    (25.20, 61.65),  # Iran corner near Gwadar
-    # West border (Iran/Afghanistan)
-    (26.40, 61.80),
-    (27.50, 62.40),
-    (28.60, 62.30),
-    (29.50, 60.90),
-    (30.80, 61.70),
-    (31.50, 60.80),
-    (32.40, 60.50),
-    (33.20, 60.90),
-    (34.10, 61.20),
-    (34.80, 62.40),
-    (35.30, 64.20),
-    (36.20, 67.80),
-    (36.70, 71.20),
-    (37.05, 74.90),
+    (37.133031, 75.158028), (36.666806, 75.896897),
+    (35.898403, 76.192848), (35.494010, 77.837451),
+    (34.653544, 76.871722), (34.504923, 75.757061),
+    (34.748887, 74.240203), (34.317699, 73.749948),
+    (33.441473, 74.104294), (32.764900, 74.451559),
+    (32.271105, 75.258642), (31.692639, 74.405929),
+    (30.979815, 74.421380), (29.976413, 73.450638),
+    (28.961592, 72.823752), (27.913180, 71.777666),
+    (27.989196, 70.616496), (26.940966, 69.514393),
+    (26.491872, 70.168927), (25.722229, 70.282873),
+    (25.215102, 70.844699), (24.356524, 71.043240),
+    (24.359134, 68.842599), (23.691965, 68.176645),
+    (23.944844, 67.443667), (24.663611, 67.145442),
+    (25.425141, 66.372828), (25.237039, 64.530408),
+    (25.218409, 62.905701), (25.078237, 61.497363),
+    (26.239975, 61.874187), (26.756532, 63.316632),
+    (27.217047, 63.233898), (27.378923, 62.755426),
+    (28.259645, 62.727830), (28.699334, 61.771868),
+    (29.303276, 61.369309), (29.829239, 60.874248),
+    (29.318572, 62.549857), (29.468331, 63.550261),
+    (29.340819, 64.148002), (29.560031, 64.350419),
+    (29.472181, 65.046862), (29.887943, 66.346473),
+    (30.738899, 66.381458), (31.304911, 66.938891),
+    (31.303154, 67.683394), (31.582930, 67.792689),
+    (31.713310, 68.556932), (31.620189, 68.926677),
+    (31.901412, 69.317764), (32.501944, 69.262522),
+    (33.105499, 69.687147), (33.358533, 70.323594),
+    (34.020120, 69.930543), (33.988856, 70.881803),
+    (34.348911, 71.156773), (34.733126, 71.115019),
+    (35.153203, 71.613076), (35.650563, 71.498768),
+    (36.074388, 71.262348), (36.509942, 71.846292),
+    (36.720007, 72.920025), (36.836176, 74.067552),
+    (37.020841, 74.575893), (37.133031, 75.158028),
 ]
 
 
@@ -139,13 +132,139 @@ def _legend_html() -> str:
       <div><span style="display:inline-block;width:10px;height:10px;background:{ACCENT_GREEN};
               border-radius:50%;margin-right:6px;"></span>Pakistan border</div>
       <div><span style="display:inline-block;width:10px;height:10px;background:{ACCENT_CYAN};
-              border-radius:50%;margin-right:6px;"></span>Defense battery</div>
+              border-radius:50%;margin-right:6px;"></span>Defender vector</div>
       <div><span style="display:inline-block;width:10px;height:10px;background:{ACCENT_RED};
-              border-radius:50%;margin-right:6px;"></span>Inbound threat</div>
+              border-radius:50%;margin-right:6px;"></span>Attacker vector</div>
       <div><span style="display:inline-block;width:10px;height:10px;background:{ACCENT_AMBER};
               border-radius:50%;margin-right:6px;"></span>Target</div>
     </div>
     """
+
+
+def _arrow_marker_html(color: str, bearing_deg: float, label: str, size: int = 32) -> str:
+    """Return a rotated arrow DivIcon. Bearing 0=N, 90=E."""
+    return (
+        f"<div style=\"transform: rotate({bearing_deg - 90:.1f}deg); "
+        f"font-size:{size}px; line-height:{size}px; color:{color}; "
+        f"text-shadow:0 0 10px {color}, 0 0 22px {color};\">"
+        f"&#10148;"
+        f"<span style=\"position:absolute; left:34px; top:8px; font-size:10px; "
+        f"font-family:'JetBrains Mono',monospace; color:{color}; "
+        f"white-space:nowrap; text-shadow:0 0 8px #000;\">{label}</span>"
+        f"</div>"
+    )
+
+
+def _nearest_battery_to(lat: float, lng: float) -> dict:
+    """Pick the defense battery closest to a target point."""
+    return min(
+        DEFENSE_BATTERIES,
+        key=lambda b: haversine(lat, lng, float(b["lat"]), float(b["lng"])),
+    )
+
+
+def _battery_for_weapon_name(weapon: str | None, target_lat: float, target_lng: float) -> dict:
+    if weapon:
+        for bat in DEFENSE_BATTERIES:
+            if bat.get("weapon") == weapon:
+                return bat
+    return _nearest_battery_to(target_lat, target_lng)
+
+
+def _draw_attack_defense_vectors(
+    m: folium.Map,
+    origin_lat: float,
+    origin_lng: float,
+    target_lat: float,
+    target_lng: float,
+    threat_class: str,
+    threat_id: str | None = None,
+    intercept: Optional[dict] = None,
+) -> None:
+    """Draw exactly one red attacker vector and one blue defender vector."""
+    mid_lat = (origin_lat + target_lat) / 2
+    mid_lng = (origin_lng + target_lng) / 2
+    weapon = (intercept or {}).get("weapon")
+    bat = _battery_for_weapon_name(weapon, target_lat, target_lng)
+
+    attacker_bearing = calculate_bearing(origin_lat, origin_lng, target_lat, target_lng)
+    defender_bearing = calculate_bearing(bat["lat"], bat["lng"], mid_lat, mid_lng)
+
+    folium.PolyLine(
+        locations=[(origin_lat, origin_lng), (target_lat, target_lng)],
+        color=ACCENT_RED,
+        weight=4,
+        opacity=0.9,
+        dash_array="10,6",
+        tooltip="Attacker path",
+    ).add_to(m)
+    folium.Marker(
+        location=(mid_lat, mid_lng),
+        icon=folium.DivIcon(
+            icon_size=(120, 44),
+            icon_anchor=(20, 20),
+            html=_arrow_marker_html(ACCENT_RED, attacker_bearing, "ATTACKER"),
+        ),
+    ).add_to(m)
+    folium.CircleMarker(
+        location=(origin_lat, origin_lng),
+        radius=7,
+        color=ACCENT_RED,
+        weight=2,
+        fill=True,
+        fill_opacity=0.9,
+        tooltip=f"Attacker origin: {threat_class}",
+    ).add_to(m)
+
+    folium.PolyLine(
+        locations=[(bat["lat"], bat["lng"]), (mid_lat, mid_lng)],
+        color=ACCENT_CYAN,
+        weight=4,
+        opacity=0.9,
+        dash_array="8,5",
+        tooltip="Defender path",
+    ).add_to(m)
+    folium.Marker(
+        location=(bat["lat"], bat["lng"]),
+        icon=folium.DivIcon(
+            icon_size=(180, 42),
+            icon_anchor=(18, 18),
+            html=(
+                f"<div style=\"font-size:22px;color:{ACCENT_CYAN};"
+                f"text-shadow:0 0 10px {ACCENT_CYAN};\">&#9679;"
+                f"<span style=\"font-size:10px;margin-left:6px;white-space:nowrap;\">DEFENDER</span>"
+                f"</div>"
+            ),
+        ),
+    ).add_to(m)
+    folium.Marker(
+        location=((bat["lat"] + mid_lat) / 2, (bat["lng"] + mid_lng) / 2),
+        icon=folium.DivIcon(
+            icon_size=(120, 44),
+            icon_anchor=(20, 20),
+            html=_arrow_marker_html(ACCENT_CYAN, defender_bearing, "DEFENDER"),
+        ),
+    ).add_to(m)
+
+    folium.Marker(
+        location=(target_lat, target_lng),
+        tooltip="Target",
+        icon=folium.Icon(color="orange", icon="star", prefix="fa"),
+    ).add_to(m)
+
+    if intercept:
+        if intercept.get("success"):
+            folium.Marker(
+                location=(mid_lat, mid_lng),
+                tooltip="NEUTRALIZED",
+                icon=folium.Icon(color="green", icon="check", prefix="fa"),
+            ).add_to(m)
+        else:
+            folium.Marker(
+                location=(target_lat, target_lng),
+                tooltip="IMPACT",
+                icon=folium.Icon(color="red", icon="bomb", prefix="fa"),
+            ).add_to(m)
 
 
 # ---------------------------------------------------------------------------
@@ -159,8 +278,8 @@ def build_pakistan_map(
     inventory: Optional[dict] = None,
     center: Optional[tuple[float, float]] = None,
     zoom: int = 5,
-    show_coverage: bool = True,
-    show_batteries: bool = True,
+    show_coverage: bool = False,
+    show_batteries: bool = False,
     show_threats: bool = True,
 ) -> str:
     """Build the dark tactical map and return its full HTML string.
@@ -226,7 +345,7 @@ def build_pakistan_map(
                 icon=folium.Icon(color="lightblue", icon="shield", prefix="fa"),
             ).add_to(m)
 
-    # ---- Threats: animated AntPath origin -> target ----
+    # ---- Threats: one red attacker vector + one blue defender vector ----
     if show_threats:
         intercept_by_tid = {r.get("threat_id"): r for r in intercepts}
         for t in threats:
@@ -237,33 +356,15 @@ def build_pakistan_map(
             target_lng = t.get("target_lng")
             if None in (origin_lat, origin_lng, target_lat, target_lng):
                 continue
-
-            # Marching-ants animated trajectory
-            AntPath(
-                locations=[(origin_lat, origin_lng), (target_lat, target_lng)],
-                color=ACCENT_RED,
-                weight=3,
-                opacity=0.85,
-                delay=600,
-                dash_array=[12, 24],
-                pulse_color=ACCENT_AMBER,
-            ).add_to(m)
-
-            # Origin marker (red dot)
-            folium.CircleMarker(
-                location=(origin_lat, origin_lng),
-                radius=5,
-                color=ACCENT_RED,
-                fill=True,
-                fill_opacity=1.0,
-                popup=folium.Popup(
-                    f"<div style='font-family: monospace; color:{TEXT_PRIMARY};'>"
-                    f"<b style='color:{ACCENT_RED};'>ORIGIN</b><br>"
-                    f"{t.get('threat_class','?')}<br>"
-                    f"id: {str(tid or '')[:8]}</div>",
-                    max_width=200,
-                ),
-            ).add_to(m)
+            _draw_attack_defense_vectors(
+                m,
+                float(origin_lat), float(origin_lng),
+                float(target_lat), float(target_lng),
+                t.get("threat_class", "threat"),
+                str(tid) if tid else None,
+                intercept_by_tid.get(tid),
+            )
+            continue
 
             # Target marker (gold star icon — folium has 'star' fa icon)
             folium.Marker(
@@ -452,6 +553,53 @@ def _info_overlay_html(remaining_km: float, eta_sec: float, threat_class: str) -
     )
 
 
+def _info_overlay_fixed_element(
+    remaining_km: float, eta_sec: float, threat_class: str
+) -> folium.Element:
+    """Screen-fixed HUD so the map bbox never shifts as telemetry updates."""
+    inner = _info_overlay_html(remaining_km, eta_sec, threat_class)
+    html = (
+        f"<div style=\"position:fixed;top:72px;left:16px;z-index:10050;pointer-events:none;\">"
+        f"{inner}</div>"
+    )
+    return folium.Element(html)
+
+
+def _static_viewport_for_engagement(
+    origin_lat: float,
+    origin_lng: float,
+    target_lat: float,
+    target_lng: float,
+) -> tuple[tuple[float, float], int]:
+    """One center + zoom for the whole trajectory animation (no per-frame refit)."""
+    defender = _nearest_battery_to(target_lat, target_lng)
+    lats = [origin_lat, target_lat, float(defender["lat"])]
+    lngs = [origin_lng, target_lng, float(defender["lng"])]
+    lat_span_raw = max(lats) - min(lats)
+    lng_span_raw = max(lngs) - min(lngs)
+    pad_lat = max(0.35, 0.28 * lat_span_raw)
+    pad_lng = max(0.35, 0.28 * lng_span_raw)
+    lat_lo, lat_hi = min(lats) - pad_lat, max(lats) + pad_lat
+    lng_lo, lng_hi = min(lngs) - pad_lng, max(lngs) + pad_lng
+    center = ((lat_lo + lat_hi) / 2.0, (lng_lo + lng_hi) / 2.0)
+    lat_span = lat_hi - lat_lo
+    lng_span = lng_hi - lng_lo
+    mid_lat = math.radians(center[0])
+    cos_lat = abs(math.cos(mid_lat)) or 1e-6
+    eff = max(lat_span, lng_span * cos_lat)
+    if eff > 20:
+        z = 4
+    elif eff > 12:
+        z = 5
+    elif eff > 7:
+        z = 6
+    elif eff > 3.5:
+        z = 7
+    else:
+        z = 8
+    return center, z
+
+
 def _frame_map(
     origin_lat: float,
     origin_lng: float,
@@ -460,23 +608,25 @@ def _frame_map(
     threat_class: str,
     progress: float,
     path_points: list[tuple[float, float]],
+    map_center: tuple[float, float],
+    map_zoom: int,
     inventory: Optional[dict] = None,
     total_duration_sec: float = 8.0,
 ) -> str:
     """Render a single animation frame as a full Folium map HTML string."""
-    # Base map (batteries + Pakistan border + auto-fit handled below).
     n = len(path_points)
     cur_idx = max(0, min(n - 1, int(progress * (n - 1))))
     cur_lat, cur_lng = path_points[cur_idx]
 
-    # Build the map but suppress the default "threats" rendering — we'll draw
-    # the partial trajectory ourselves so it stays in sync with the animation.
+    # Fixed center/zoom every frame — avoids fit_bounds jitter and full map jumps.
     m = folium.Map(
-        location=[(origin_lat + target_lat) / 2, (origin_lng + target_lng) / 2],
-        zoom_start=5,
+        location=[map_center[0], map_center[1]],
+        zoom_start=int(map_zoom),
         tiles="CartoDB dark_matter",
         control_scale=True,
-        min_zoom=4, max_zoom=10, zoom_control=True,
+        min_zoom=4,
+        max_zoom=10,
+        zoom_control=True,
     )
 
     # Pakistan border (same passes as build_pakistan_map for consistency).
@@ -485,20 +635,8 @@ def _frame_map(
     folium.PolyLine(locations=PAKISTAN_BORDER, color=ACCENT_GREEN,
                     weight=8, opacity=0.15).add_to(m)
 
-    # Defense batteries + coverage rings (lightweight; just markers).
-    for bat in DEFENSE_BATTERIES:
-        color = _bat_color(bat)
-        folium.Circle(
-            location=(bat["lat"], bat["lng"]),
-            radius=max(bat.get("range_km", 1), 1) * 1000.0,
-            color=color, weight=1.0, fill=True,
-            fill_opacity=0.05, opacity=0.4,
-        ).add_to(m)
-        folium.Marker(
-            location=(bat["lat"], bat["lng"]),
-            tooltip=bat["name"],
-            icon=folium.Icon(color="lightblue", icon="shield", prefix="fa"),
-        ).add_to(m)
+    # Pick one defender so the engagement reads clearly on stage.
+    defender = _nearest_battery_to(target_lat, target_lng)
 
     # Origin marker (red dot)
     folium.CircleMarker(
@@ -512,6 +650,45 @@ def _frame_map(
         location=(target_lat, target_lng),
         tooltip="Target",
         icon=folium.Icon(color="orange", icon="star", prefix="fa"),
+    ).add_to(m)
+
+    # Defender path: one blue interceptor arrow from the selected battery to
+    # the midcourse intercept point.
+    intercept_idx = max(0, min(n - 1, int(0.60 * (n - 1))))
+    intercept_lat, intercept_lng = path_points[intercept_idx]
+    defender_path = great_circle_path(
+        defender["lat"], defender["lng"], intercept_lat, intercept_lng, n,
+    )
+    defender_progress = max(0.0, min(1.0, (progress - 0.15) / 0.65))
+    defender_idx = max(0, min(n - 1, int(defender_progress * (n - 1))))
+    defender_cur_lat, defender_cur_lng = defender_path[defender_idx]
+    defender_completed = defender_path[: defender_idx + 1]
+    if len(defender_completed) > 1:
+        folium.PolyLine(
+            locations=defender_completed,
+            color=ACCENT_CYAN,
+            weight=3,
+            opacity=0.9,
+            dash_array="8,5",
+        ).add_to(m)
+    folium.CircleMarker(
+        location=(defender["lat"], defender["lng"]),
+        radius=6,
+        color=ACCENT_CYAN,
+        fill=True,
+        fill_opacity=0.9,
+        tooltip="Defender battery",
+    ).add_to(m)
+    defender_bearing = calculate_bearing(
+        defender_cur_lat, defender_cur_lng, intercept_lat, intercept_lng,
+    )
+    folium.Marker(
+        location=(defender_cur_lat, defender_cur_lng),
+        icon=folium.DivIcon(
+            icon_size=(110, 42),
+            icon_anchor=(20, 20),
+            html=_arrow_marker_html(ACCENT_CYAN, defender_bearing, "DEFENDER", size=26),
+        ),
     ).add_to(m)
 
     # Completed path (solid red, dashed)
@@ -537,35 +714,20 @@ def _frame_map(
     folium.Marker(
         location=(cur_lat, cur_lng),
         icon=folium.DivIcon(
-            icon_size=(40, 40),
+            icon_size=(120, 44),
             icon_anchor=(20, 20),
-            html=_moving_threat_marker_html(bearing),
+            html=_arrow_marker_html(ACCENT_RED, bearing, "ATTACKER", size=30),
         ),
     ).add_to(m)
 
-    # Info overlay anchored slightly off the missile so it doesn't overlap
     remaining_km = haversine(cur_lat, cur_lng, target_lat, target_lng)
     eta_sec = max(0.0, (1.0 - progress) * total_duration_sec)
-    info_lat = cur_lat + 0.4
-    info_lng = cur_lng + 0.4
-    folium.Marker(
-        location=(info_lat, info_lng),
-        icon=folium.DivIcon(
-            icon_size=(180, 80),
-            html=_info_overlay_html(remaining_km, eta_sec, threat_class),
-        ),
-    ).add_to(m)
 
-    # Legend
+    # Legend + fixed HUD (not geo-located — keeps the Leaflet view stable).
     m.get_root().html.add_child(folium.Element(_legend_html()))
-
-    # Smart zoom: keep both endpoints in view.
-    lats = [origin_lat, target_lat]
-    lngs = [origin_lng, target_lng]
-    pad_lat = max(0.5, 0.30 * (max(lats) - min(lats)))
-    pad_lng = max(0.5, 0.30 * (max(lngs) - min(lngs)))
-    m.fit_bounds([[min(lats) - pad_lat, min(lngs) - pad_lng],
-                  [max(lats) + pad_lat, max(lngs) + pad_lng]])
+    m.get_root().html.add_child(
+        _info_overlay_fixed_element(remaining_km, eta_sec, threat_class)
+    )
 
     return m.get_root().render()
 
@@ -587,14 +749,236 @@ def animate_threat_path(
     """
     n_frames = max(2, int(n_frames))
     path = great_circle_path(origin_lat, origin_lng, target_lat, target_lng, n_frames)
+    center, zoom = _static_viewport_for_engagement(
+        origin_lat, origin_lng, target_lat, target_lng
+    )
     frames: list[str] = []
     for i in range(n_frames):
         progress = i / (n_frames - 1)
         frames.append(
             _frame_map(
-                origin_lat, origin_lng, target_lat, target_lng, threat_class,
-                progress, path, inventory=inventory,
+                origin_lat,
+                origin_lng,
+                target_lat,
+                target_lng,
+                threat_class,
+                progress,
+                path,
+                center,
+                zoom,
+                inventory=inventory,
                 total_duration_sec=total_duration_sec,
             )
         )
     return frames
+
+
+def build_client_trajectory_map_html(
+    origin_lat: float,
+    origin_lng: float,
+    target_lat: float,
+    target_lng: float,
+    threat_class: str,
+    threat_id: str = "",
+    *,
+    path_resolution: int = 192,
+    duration_ms: int = 8800,
+    inventory: Optional[dict] = None,
+) -> str:
+    """Standalone Leaflet map: one iframe, client RAF animation (no Gradio re-yields).
+
+    Lines/geodesic track the basemap on zoom; arrow glyph scales with zoom level.
+    Listens for ``postMessage`` commands ``{action: 'aegis_trajectory_outcome', ...}``.
+    """
+    del inventory  # reserved — battery rings use static DEFENSE_BATTERIES
+    path = great_circle_path(origin_lat, origin_lng, target_lat, target_lng, path_resolution)
+    (cen_lat, cen_lng), zoom = _static_viewport_for_engagement(
+        origin_lat, origin_lng, target_lat, target_lng,
+    )
+    path_json = json.dumps([[float(a), float(b)] for a, b in path])
+    border_json = json.dumps([[float(a), float(b)] for a, b in PAKISTAN_BORDER])
+    bats = []
+    for b in DEFENSE_BATTERIES:
+        bats.append({
+            "lat": float(b["lat"]),
+            "lng": float(b["lng"]),
+            "name": str(b.get("name", b.get("id", ""))),
+            "range_km": float(b.get("range_km", 80)),
+        })
+    batteries_json = json.dumps(bats)
+    tid_js = json.dumps(str(threat_id or ""))
+    cls_js = json.dumps(str(threat_class or "?"))
+
+    # templating without f-string brace conflicts
+    return """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"/>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<style>
+html,body{margin:0;padding:0;height:100%;background:#0a0e14;overflow:hidden;}
+#map{height:100%;width:100%;background:#0a0e14;}
+.aegis-hud{
+  position:fixed;z-index:800;top:10px;left:50%;transform:translateX(-50%);
+  font:11px 'JetBrains Mono',ui-monospace,monospace;color:#00d4ff;
+  background:rgba(10,14,20,0.92);border:1px solid #00d4ff88;padding:8px 12px;border-radius:4px;
+  pointer-events:none;white-space:nowrap;
+}
+.aegis-toast{
+  position:fixed;z-index:900;bottom:18px;left:50%;transform:translateX(-50%);
+  font:13px Orbitron,system-ui,sans-serif;padding:12px 22px;border-radius:4px;display:none;
+  letter-spacing:1px;text-align:center;
+}
+.aegis-toast.show{display:block;animation:aegisPop .45s ease-out;}
+.aegis-toast.ok{color:#0f0;border:2px solid #00ff41;background:rgba(0,40,20,0.95);text-shadow:0 0 12px #0f0;}
+.aegis-toast.bad{color:#ff3355;border:2px solid #ff0033;background:rgba(40,0,12,0.95);}
+@keyframes aegisPop{from{opacity:0;transform:translateX(-50%) scale(.92);}to{opacity:1;transform:translateX(-50%) scale(1);}}
+.leaflet-div-icon.aegis-tip{border:none;background:transparent;}
+.aegis-missile-inner{
+  font-size:26px;color:#ff0033;text-shadow:0 0 12px #ff0033;
+  transform-origin:center center;line-height:1;
+}
+</style></head><body>
+<div id="map"></div>
+<div class="aegis-hud" id="hud">INCOMING · <span id="hClass"></span> · <span id="hDist">—</span></div>
+<div class="aegis-toast ok" id="toastOk">MISSILE INTERCEPTED</div>
+<div class="aegis-toast bad" id="toastBad">TARGET IMPACT — defensive window missed</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+(function(){
+const PATH = """ + path_json + """;
+const CENTER = [""" + str(cen_lat) + """, """ + str(cen_lng) + """];
+const ZOOM = """ + str(int(zoom)) + """;
+const TGT = [""" + str(target_lat) + """, """ + str(target_lng) + """];
+const DURATION = """ + str(int(duration_ms)) + """;
+const BORDER = """ + border_json + """;
+const BATS = """ + batteries_json + """;
+const THREAT_ID =  """ + tid_js + """;
+const THREAT_CLASS = """ + cls_js + """;
+
+function haversineKm(a,b){
+  const R=6371, p1=Math.PI*a[0]/180, p2=Math.PI*b[0]/180;
+  const dP=Math.PI*(b[0]-a[0])/180, dL=Math.PI*(b[1]-a[1])/180;
+  const x=Math.sin(dP/2)**2+Math.cos(p1)*Math.cos(p2)*Math.sin(dL/2)**2;
+  return 2*R*Math.asin(Math.min(1,Math.sqrt(x)));
+}
+function bearing(a,b){
+  const y=Math.sin((b[1]-a[1])*Math.PI/180)*Math.cos(b[0]*Math.PI/180);
+  const x=Math.cos(a[0]*Math.PI/180)*Math.sin(b[0]*Math.PI/180)-
+    Math.sin(a[0]*Math.PI/180)*Math.cos(b[0]*Math.PI/180)*Math.cos((b[1]-a[1])*Math.PI/180);
+  return (Math.atan2(y,x)*180/Math.PI+360)%360;
+}
+function posAlongPath(t){
+  if(!PATH.length)return [0,0];
+  t=Math.max(0,Math.min(1,t));
+  const n=PATH.length;
+  if(n===1)return PATH[0];
+  const f=t*(n-1), i=Math.floor(f), u=f-i;
+  const p0=PATH[i], p1=PATH[Math.min(n-1,i+1)];
+  return [p0[0]+(p1[0]-p0[0])*u, p0[1]+(p1[1]-p0[1])*u];
+}
+const map=L.map('map',{zoomControl:true,attributionControl:true}).setView(CENTER,ZOOM);
+L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{
+  attribution:'&copy; OpenStreetMap &copy; CARTO',subdomains:'abcd',maxZoom:20,
+}).addTo(map);
+if(BORDER&&BORDER.length>1){
+  L.polyline(BORDER.map(([a,b])=>[a,b]),{color:'#00ff41',weight:2,opacity:0.55}).addTo(map);
+}
+BATS.forEach(b=>{
+  L.circle([b.lat,b.lng],{
+    radius:(b.range_km||80)*1000,color:'#00d4ff',fill:false,weight:1,opacity:0.35,
+  }).addTo(map);
+  L.circleMarker([b.lat,b.lng],{radius:4,color:'#00d4ff',fillOpacity:0.9}).addTo(map);
+});
+const fullLine=L.polyline(PATH.map(([a,b])=>[a,b]),{color:'#663333',weight:2,opacity:0.35,
+  dashArray:'6 10'}).addTo(map);
+let trail=L.polyline([],{color:'#ff0033',weight:3,opacity:0.92}).addTo(map);
+const tip=document.createElement('div');
+tip.className='aegis-missile-inner';
+tip.innerHTML='&#10148;';
+const marker=L.marker(PATH[0],{
+  icon:L.divIcon({className:'aegis-tip',html:tip,iconSize:[36,36],iconAnchor:[18,18]}),
+}).addTo(map);
+let hitPulse=null;
+function zoomScale(){
+  const z=map.getZoom();
+  return Math.max(0.48,Math.min(2.5,Math.pow(1.18,z-5.6)));
+}
+function applyZoomToArrow(){
+  const sc=zoomScale();
+  const br=marker._bearing!=null?marker._bearing:0;
+  tip.style.transform='rotate('+(br-90)+'deg) scale('+sc+')';
+}
+map.on('zoom zoomend', applyZoomToArrow);
+
+let raf=0, t0=0, running=false, intercepted=false, finished=false;
+function showToast(el){ el.classList.add('show'); }
+function stopAll(){
+  running=false;
+  if(raf)cancelAnimationFrame(raf);
+  raf=0;
+}
+function onIntercept(){
+  if(intercepted||finished)return;
+  intercepted=true; finished=true; stopAll();
+  const tHit=0.58;
+  const p=posAlongPath(tHit);
+  marker.setLatLng(p);
+  trail.setLatLngs(PATH.slice(0,Math.max(2,Math.floor(tHit*(PATH.length-1)))).map(x=>[x[0],x[1]]));
+  fullLine.setStyle({opacity:0.15});
+  L.polyline([[p[0],p[1]],[TGT[0],TGT[1]]],{color:'#00d4ff',weight:2,dashArray:'4 6',opacity:0.85}).addTo(map);
+  document.getElementById('toastOk').classList.add('show');
+  document.getElementById('hud').textContent='INTERCEPT CONFIRMED';
+  map.once('click',()=>{}); // keep map live
+}
+function runImpactGlow(){
+  if(hitPulse)return;
+  let step=0;
+  const mk=L.circleMarker(TGT,{radius:3,color:'#ff0033',fillColor:'#ff2200',fillOpacity:0.15,weight:1}).addTo(map);
+  hitPulse=setInterval(()=>{
+    step++;
+    const r=3+step*22/40, op=0.08+step*0.018;
+    mk.setRadius(r); mk.setStyle({fillOpacity:Math.min(0.85,op)});
+    if(step>=40){clearInterval(hitPulse); hitPulse=null;}
+  },48);
+  showToast(document.getElementById('toastBad'));
+}
+function tick(ts){
+  if(!running||intercepted)return;
+  if(!t0)t0=ts;
+  let u=(ts-t0)/DURATION;
+  if(u>=1){
+    u=1; running=false; finished=true;
+    if(!intercepted)runImpactGlow();
+    trail.setLatLngs(PATH.map(x=>[x[0],x[1]]));
+    marker.setLatLng(TGT);
+    return;
+  }
+  const p=posAlongPath(u);
+  marker.setLatLng(p);
+  const br=bearing(p,TGT);
+  marker._bearing=br;
+  applyZoomToArrow();
+  const cut=Math.max(1,Math.ceil(u*(PATH.length-1))+1);
+  trail.setLatLngs(PATH.slice(0,cut).map(x=>[x[0],x[1]]));
+  const rem=haversineKm(p,TGT);
+  document.getElementById('hDist').textContent=rem.toFixed(0)+' km to target';
+  document.getElementById('hClass').textContent=THREAT_CLASS;
+  raf=requestAnimationFrame(tick);
+}
+function go(){ running=true; t0=0; raf=requestAnimationFrame(tick); }
+
+window.addEventListener('message',(e)=>{
+  const d=e.data;
+  if(!d||typeof d!=='object')return;
+  if(d.action!=='aegis_trajectory_outcome')return;
+  const p=d.payload||{};
+  if(THREAT_ID&&p.threat_id&&p.threat_id!==THREAT_ID)return;
+  const out=(p.outcome||'').toLowerCase();
+  if(out==='intercept'||out==='success')onIntercept();
+  else if(out==='impact'||out==='leak'||out==='miss'){ intercepted=false; finished=true; stopAll(); runImpactGlow(); }
+});
+
+document.getElementById('hClass').textContent=THREAT_CLASS;
+go();
+})();
+</script>
+</body></html>"""
