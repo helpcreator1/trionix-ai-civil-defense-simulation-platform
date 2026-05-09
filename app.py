@@ -547,13 +547,37 @@ def render_top_nav(threat_level: str = "DEFCON-3", threat_color: str = "amber") 
 """
 
 
+def _norm_session_stats(raw) -> dict:
+    """Cumulative engagement counters for the current browser session (until reload)."""
+    if not raw or not isinstance(raw, dict):
+        return {"detected": 0, "neutralized": 0, "leaked": 0, "cost": 0}
+    return {
+        "detected": max(0, int(raw.get("detected", 0))),
+        "neutralized": max(0, int(raw.get("neutralized", 0))),
+        "leaked": max(0, int(raw.get("leaked", 0))),
+        "cost": max(0, int(raw.get("cost", 0))),
+    }
+
+
+def _session_status_payload(base: dict, wave_n: int, wave_l: int, wave_c: int, inventory: dict) -> dict:
+    """Merge committed session totals with the in-progress engagement wave."""
+    return {
+        "detected": base["detected"],
+        "neutralized": base["neutralized"] + wave_n,
+        "leaked": base["leaked"] + wave_l,
+        "cost": base["cost"] + wave_c,
+        "inventory": inventory,
+    }
+
+
 def render_status_bar(stats: dict) -> str:
     detected = stats.get("detected", 0)
     neutralized = stats.get("neutralized", 0)
     leaked = stats.get("leaked", 0)
     cost = stats.get("cost", 0)
     inv = stats.get("inventory", get_inventory())
-    success_rate = (neutralized / detected * 100) if detected else 0
+    engaged = neutralized + leaked
+    success_rate = (neutralized / engaged * 100) if engaged > 0 else 0.0
     cells = []
     cells.append(_status_cell("THREATS DETECTED", str(detected), "cyan"))
     cells.append(_status_cell("NEUTRALIZED", str(neutralized), "green"))
@@ -968,12 +992,13 @@ def _build_attack_threat(threat_label: str, origin_country: str, origin_loc: str
     return t
 
 
-def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_mult, history, feed_accum):
+def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_mult, history, feed_accum, session_stats):
     """ATTACK MODE: client-side Leaflet trajectory (no iframe flicker), then pipeline."""
     pri = feed_accum or ""
     threat = _build_attack_threat(threat_label, origin_country, origin_loc, target_label,
                                   float(speed_mult or 1.0))
     inventory = get_inventory()
+    sess = _norm_session_stats(session_stats)
 
     if threat is None:
         err_html = (
@@ -985,8 +1010,7 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
         )
         feed_out = err_html + pri
         nav = render_top_nav("DEFCON-3", "amber")
-        status_bar = render_status_bar({"detected": 0, "neutralized": 0, "leaked": 0,
-                                        "cost": 0, "inventory": inventory})
+        status_bar = render_status_bar({**sess, "inventory": inventory})
         map_html_idle = _iframe(build_pakistan_map(inventory=inventory),
                                 height=540, elem_id="aegis-map-frame")
         yield (
@@ -995,15 +1019,15 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
             history or [], None,
             render_active_threat_banner(None),
             feed_out,
+            sess,
         )
         return
 
     threats = [threat]
     threats_by_id = {threat["id"]: threat}
-    detected = 1
-    neutralized = 0
-    leaked = 0
-    total_cost = 0
+    base = dict(sess)
+    base["detected"] += 1
+    wave_n, wave_l, wave_c = 0, 0, 0
 
     # Initial transmission card (prepend — accumulate with prior log)
     intro = (
@@ -1021,8 +1045,7 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
     )
     feed_html = intro + pri
     nav = render_top_nav("DEFCON-2", "red")
-    status_bar = render_status_bar({"detected": detected, "neutralized": 0, "leaked": 0,
-                                    "cost": 0, "inventory": inventory})
+    status_bar = render_status_bar(_session_status_payload(base, 0, 0, 0, inventory))
     new_history = list(history or [])
     new_history.append({"threat_class": threat["threat_class"],
                         "target_name": threat["target_name"], "ts": _ts()})
@@ -1047,6 +1070,7 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
         new_history, threat,
         render_active_threat_banner(threat),
         feed_html,
+        gr.update(),
     )
     bus = _bus_payload([])
 
@@ -1075,37 +1099,41 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
                         "action": "aegis_trajectory_outcome",
                         "payload": {"threat_id": tid, "outcome": "intercept"},
                     })
-                    neutralized += 1
+                    wave_n += 1
                 else:
                     pending_cmds.append({
                         "action": "aegis_trajectory_outcome",
                         "payload": {"threat_id": tid, "outcome": "impact"},
                     })
-                    leaked += 1
-                total_cost += int(r.get("cost", 0) or 0)
+                    wave_l += 1
+                wave_c += int(r.get("cost", 0) or 0)
                 inventory = get_inventory()
         elif node == "battle_assessor":
             rep = partial.get("final_report", {}) or {}
             n2 = rep.get("neutralized")
             l2 = rep.get("leakers")
             c2 = rep.get("total_cost")
-            if n2 is not None: neutralized = int(n2)
-            if l2 is not None: leaked = int(l2)
-            if c2 is not None: total_cost = int(c2)
+            if n2 is not None:
+                wave_n = int(n2)
+            if l2 is not None:
+                wave_l = int(l2)
+            if c2 is not None:
+                wave_c = int(c2)
             inventory = get_inventory()
 
         frame_cmds = pending_cmds
         pending_cmds = []
         bus = _bus_payload(frame_cmds)
-        status_bar = render_status_bar({"detected": detected, "neutralized": neutralized,
-                                        "leaked": leaked, "cost": total_cost,
-                                        "inventory": inventory})
+        status_bar = render_status_bar(
+            _session_status_payload(base, wave_n, wave_l, wave_c, inventory),
+        )
         yield (
             feed_html, map_html, bus, nav, status_bar,
             render_arsenal(inventory), render_threat_history(new_history),
             new_history, threat,
             render_active_threat_banner(threat),
             feed_html,
+            gr.update(),
         )
 
     map_html = _iframe(
@@ -1113,14 +1141,18 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
         height=540, elem_id="aegis-map-frame",
     )
     nav = render_top_nav("DEFCON-3", "amber")
+    session_out = dict(base)
+    session_out["neutralized"] += wave_n
+    session_out["leaked"] += wave_l
+    session_out["cost"] += wave_c
     yield (
         feed_html, map_html, _bus_payload([]), nav,
-        render_status_bar({"detected": detected, "neutralized": neutralized,
-                           "leaked": leaked, "cost": total_cost, "inventory": inventory}),
+        render_status_bar({**session_out, "inventory": inventory}),
         render_arsenal(inventory), render_threat_history(new_history),
         new_history, threat,
         render_active_threat_banner(threat),
         feed_html,
+        session_out,
     )
 
 
@@ -1200,6 +1232,7 @@ def handle_launch(
     origin_country,
     origin_loc,
     feed_accum,
+    session_stats,
 ):
     pri = feed_accum or ""
     # region agent log
@@ -1244,10 +1277,10 @@ def handle_launch(
     # endregion
 
     # Initial UI state
-    detected = len(threats)
-    neutralized = 0
-    leaked = 0
-    total_cost = 0
+    sess = _norm_session_stats(session_stats)
+    base = dict(sess)
+    base["detected"] += len(threats)
+    wave_n, wave_l, wave_c = 0, 0, 0
     inventory = get_inventory()
     feed_html = pri
 
@@ -1257,7 +1290,7 @@ def handle_launch(
         f'  <div class="head"><span class="badge" style="color:#ffb800;border:1px solid #ffb80055;">[CMD] LAUNCH</span>'
         f'  <span class="ts">{_ts()}</span></div>'
         f'  <div class="body">'
-        f'    <span class="k">threats:</span> <span class="v">{detected}</span> &nbsp;'
+        f'    <span class="k">threats:</span> <span class="v">{len(threats)}</span> &nbsp;'
         f'    <span class="k">primary class:</span> <span class="v">{threats[0]["threat_class"]}</span><br>'
         f'    <span class="k">primary target:</span> <span class="v">{threats[0]["target_name"]}</span> '
         f'    <span class="k">city:</span> <span class="v">{threats[0]["target_city"]}</span>'
@@ -1296,13 +1329,14 @@ def handle_launch(
     new_history = new_history[-20:]
 
     nav = render_top_nav("DEFCON-2", "red")
-    status_bar = render_status_bar({"detected": detected, "neutralized": 0, "leaked": 0, "cost": 0, "inventory": inventory})
+    status_bar = render_status_bar(_session_status_payload(base, 0, 0, 0, inventory))
 
     yield (
         feed_html, map_html, bus, nav, status_bar,
         render_arsenal(inventory), render_threat_history(new_history),
         new_history,
         feed_html,
+        gr.update(),
     )
 
     # Stream pipeline
@@ -1350,12 +1384,10 @@ def handle_launch(
                 # Update radar contact (tracked or removed)
                 if r.get("success"):
                     pending_cmds.append({"action": "remove_contact", "payload": {"id": tid}})
-                # Tally
-                if r.get("success"):
-                    neutralized += 1
+                    wave_n += 1
                 else:
-                    leaked += 1
-                total_cost += int(r.get("cost", 0) or 0)
+                    wave_l += 1
+                wave_c += int(r.get("cost", 0) or 0)
                 intercept_count += 1
                 # Inventory snapshot
                 inventory = get_inventory()
@@ -1366,22 +1398,25 @@ def handle_launch(
             n2 = rep.get("neutralized")
             l2 = rep.get("leakers")
             c2 = rep.get("total_cost")
-            if n2 is not None: neutralized = int(n2)
-            if l2 is not None: leaked = int(l2)
-            if c2 is not None: total_cost = int(c2)
+            if n2 is not None:
+                wave_n = int(n2)
+            if l2 is not None:
+                wave_l = int(l2)
+            if c2 is not None:
+                wave_c = int(c2)
             inventory = get_inventory()
 
         bus = _bus_payload(pending_cmds)
-        status_bar = render_status_bar({
-            "detected": detected, "neutralized": neutralized,
-            "leaked": leaked, "cost": total_cost, "inventory": inventory,
-        })
+        status_bar = render_status_bar(
+            _session_status_payload(base, wave_n, wave_l, wave_c, inventory),
+        )
 
         yield (
             feed_html, map_html, bus, nav, status_bar,
             render_arsenal(inventory), render_threat_history(new_history),
             new_history,
             feed_html,
+            gr.update(),
         )
 
     # Final pass — re-render map with intercept outcomes and update DEFCON
@@ -1390,10 +1425,11 @@ def handle_launch(
         height=540, elem_id="aegis-map-frame",
     )
     nav = render_top_nav("DEFCON-3", "amber")
-    status_bar = render_status_bar({
-        "detected": detected, "neutralized": neutralized,
-        "leaked": leaked, "cost": total_cost, "inventory": inventory,
-    })
+    session_out = dict(base)
+    session_out["neutralized"] += wave_n
+    session_out["leaked"] += wave_l
+    session_out["cost"] += wave_c
+    status_bar = render_status_bar({**session_out, "inventory": inventory})
     # region agent log
     _debug_log(
         "pre-audit",
@@ -1401,10 +1437,10 @@ def handle_launch(
         "app.py:handle_launch.final",
         "Launch handler completed",
         {
-            "detected": detected,
-            "neutralized": neutralized,
-            "leaked": leaked,
-            "total_cost": total_cost,
+            "detected": session_out["detected"],
+            "neutralized": session_out["neutralized"],
+            "leaked": session_out["leaked"],
+            "total_cost": session_out["cost"],
             "intercept_records": len(intercept_records),
             "inventory": inventory,
         },
@@ -1415,21 +1451,24 @@ def handle_launch(
         render_arsenal(inventory), render_threat_history(new_history),
         new_history,
         feed_html,
+        session_out,
     )
 
 
-def handle_reset(history):
+def handle_reset(history, session_stats):
     nav = render_top_nav("DEFCON-3", "amber")
     inventory = get_inventory()
     map_html = _iframe(build_pakistan_map(inventory=inventory), height=540, elem_id="aegis-map-frame")
     bus = _bus_payload([{"action": "reset", "payload": {}}, {"action": "clear", "payload": {}}])
+    sess = _norm_session_stats(session_stats)
     return (
         "", map_html, bus, nav,
-        render_status_bar({"detected": 0, "neutralized": 0, "leaked": 0, "cost": 0, "inventory": inventory}),
+        render_status_bar({**sess, "inventory": inventory}),
         render_arsenal(inventory),
         render_threat_history(history or []),
         history or [],
         "",
+        sess,
     )
 
 
@@ -1506,6 +1545,9 @@ def build_app() -> gr.Blocks:
         history_state = gr.State([])
         active_threat_state = gr.State(None)
         feed_accum_state = gr.State("")
+        session_stats_state = gr.State(
+            {"detected": 0, "neutralized": 0, "leaked": 0, "cost": 0},
+        )
         # Hidden bus
         bus = gr.Textbox(value="", elem_id="aegis-bus", visible=True)
 
@@ -1646,38 +1688,41 @@ def build_app() -> gr.Blocks:
             handle_attack,
             inputs=[
                 threat_dd, country_dd, origin_loc_dd, target_dd, speed_slider,
-                history_state, feed_accum_state,
+                history_state, feed_accum_state, session_stats_state,
             ],
             outputs=[
                 feed_html, map_html, bus, nav, status_bar_html,
                 arsenal_html, history_html, history_state,
                 active_threat_state, defense_banner, feed_accum_state,
+                session_stats_state,
             ],
             concurrency_limit=1,
         )
 
-        def _swarm_go(threat, tgt, spd, hist, country, oloc, f_acc):
-            yield from handle_launch(threat, tgt, spd, True, hist, country, oloc, f_acc)
+        def _swarm_go(threat, tgt, spd, hist, country, oloc, f_acc, sess):
+            yield from handle_launch(threat, tgt, spd, True, hist, country, oloc, f_acc, sess)
 
         swarm_btn.click(
             _swarm_go,
             inputs=[
                 threat_dd, target_dd, speed_slider, history_state,
-                country_dd, origin_loc_dd, feed_accum_state,
+                country_dd, origin_loc_dd, feed_accum_state, session_stats_state,
             ],
             outputs=[
                 feed_html, map_html, bus, nav, status_bar_html,
                 arsenal_html, history_html, history_state, feed_accum_state,
+                session_stats_state,
             ],
             concurrency_limit=1,
         )
 
         reset_btn.click(
             handle_reset,
-            inputs=[history_state],
+            inputs=[history_state, session_stats_state],
             outputs=[
                 feed_html, map_html, bus, nav, status_bar_html,
                 arsenal_html, history_html, history_state, feed_accum_state,
+                session_stats_state,
             ],
         )
 

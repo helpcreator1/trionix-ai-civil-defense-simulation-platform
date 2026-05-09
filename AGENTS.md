@@ -70,5 +70,7 @@ Spec: Each agent uses GPT-4o, returns valid JSON
 - 2026-05-09: [CLAUDE CODE] Realistic threat cruise/transit `speed_kmh` bands in `threat_generator.py`; Leaflet trajectory duration from haversine distance ÷ speed with ~96× time compression + HUD real ETA note; speed slider relabeled as multiplier on class nominal speed.
 - 2026-05-09: [CURSOR/CLAUDE] Client-side Leaflet trajectory player in `map_builder.build_client_trajectory_map_html` (RAF path, zoom-scaled arrow, slow red impact if window missed); `app.py` ATTACK MODE yields one iframe + optional Folium summary; pipeline + defense emit `aegis_trajectory_outcome` on bus; LIVE TRANSMISSION log accumulates via `feed_accum_state` with START NOW to clear; SWARM uses one origin cluster from Origin Country/Location (fallback synthetic axis); DEFENSE card buttons + kill-probability auto-bus signal intercept.
 
+- 2026-05-09: [CLAUDE CODE] Persistent session status bar: cumulative detected / neutralized / leaked / cost in `gr.State` (survives Reset + START NOW; clears on page reload); success rate = neutralized ÷ (neutralized + leaked); readiness still live from ammo inventory.
+
 ## BLOCKERS
 (List any cross-zone dependencies here)

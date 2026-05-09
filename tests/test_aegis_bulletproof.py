@@ -138,6 +138,7 @@ class BulletproofPipelineTests(unittest.TestCase):
                 1.0,
                 [],
                 "",
+                {},
             )
             last = None
             with _suppress_upstream_warnings():
