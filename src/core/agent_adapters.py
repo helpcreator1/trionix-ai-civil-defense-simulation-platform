@@ -12,10 +12,231 @@ Call ``install()`` exactly once at app startup. It is idempotent.
 from __future__ import annotations
 
 import inspect
+import os
+import random
+import sys
 from typing import Any
 
 from src.core.defense_systems import DEFENSE_SYSTEMS
 from src.core.weather import weather_modifier
+
+
+# ---------------------------------------------------------------------------
+# Bulletproof fallbacks: when an agent module errors / times out / returns an
+# {"error": "..."} dict, the wrapper substitutes one of these deterministic
+# local results so the demo never shows "no viable assignment" or 0 intercepts.
+# Outputs match the SHAPE Codex's agents return — they then flow through the
+# normal _adapt_* layer below, so the rest of the pipeline / UI is unchanged.
+# ---------------------------------------------------------------------------
+
+
+_SEVERITY_BY_CLASS = {
+    "drone": 3, "mortar": 4, "drone_swarm": 5, "military_uav": 5,
+    "fighter": 6, "cruise_missile": 7, "anti_ship": 7,
+    "ballistic": 9, "hypersonic": 10, "icbm": 10,
+}
+
+# Ordered weapon preferences per threat class (best-effort tactical match).
+_WEAPON_PREF_BY_CLASS = {
+    "icbm":           ["thaad", "patriot_pac3", "davids_sling"],
+    "hypersonic":     ["thaad", "patriot_pac3", "davids_sling"],
+    "ballistic":      ["patriot_pac3", "thaad", "davids_sling"],
+    "cruise_missile": ["patriot_pac3", "davids_sling", "iron_dome"],
+    "anti_ship":      ["patriot_pac3", "davids_sling", "iron_dome"],
+    "fighter":        ["davids_sling", "patriot_pac3", "iron_dome"],
+    "military_uav":   ["davids_sling", "iron_dome", "laser_dew"],
+    "drone":          ["laser_dew", "iron_dome", "phalanx"],
+    "drone_swarm":    ["iron_dome", "laser_dew", "phalanx"],
+    "mortar":         ["iron_dome", "phalanx", "laser_dew"],
+}
+
+# Reasoning labels used by the local fallback (kept short, military-flavoured).
+_RESPONSE_LAYER_BY_CLASS = {
+    "icbm": "strategic exo-atmospheric", "hypersonic": "strategic",
+    "ballistic": "upper-tier theatre", "cruise_missile": "lower-tier theatre",
+    "anti_ship": "lower-tier theatre", "fighter": "air defense",
+    "military_uav": "air defense", "drone": "point defense",
+    "drone_swarm": "point defense", "mortar": "point defense",
+}
+
+
+def _is_agent_error(out: Any) -> bool:
+    """True if the agent's return value should trigger fallback."""
+    if out is None:
+        return True
+    if not isinstance(out, dict):
+        return True
+    err = out.get("error")
+    if err is None or err == "" or err is False:
+        return False
+    return True
+
+
+def _emit_fallback(label: str) -> None:
+    if os.environ.get("AEGIS_ADAPTER_QUIET", "").strip().lower() in {"1", "true", "yes"}:
+        return
+    print(f"[aegis-adapter] {label} fallback engaged", file=sys.stderr)
+
+
+def _fallback_radar(threat: dict) -> dict:
+    """Return a Codex-shaped radar analysis derived from the threat dict alone."""
+    threat = threat or {}
+    cls = threat.get("threat_class", "drone")
+    severity = _SEVERITY_BY_CLASS.get(cls, 6)
+    speed_kmh = float(threat.get("speed_kmh") or 0)
+    distance_km = float(threat.get("distance_km") or 0)
+    if speed_kmh > 0 and distance_km > 0:
+        eta = distance_km / speed_kmh * 3600.0
+    else:
+        eta = float(threat.get("eta_sec") or 60.0)
+    return {
+        "threat_class": cls,
+        "severity": severity,
+        "time_to_impact_seconds": int(eta),
+        "confidence": 0.85,
+        "recommended_response_layer": _RESPONSE_LAYER_BY_CLASS.get(cls, "air defense"),
+        "reasoning": (
+            f"Local fallback: {cls} class, severity {severity}, ETA ~{int(eta)}s. "
+            "AI service unavailable; using deterministic doctrine."
+        ),
+    }
+
+
+def _pick_weapon(threat_class: str, inventory: dict) -> str:
+    """Pick the best in-stock weapon for the threat class."""
+    inventory = inventory or {}
+    prefs = _WEAPON_PREF_BY_CLASS.get(threat_class, ["iron_dome", "patriot_pac3", "phalanx"])
+    for w in prefs:
+        if int(inventory.get(w, 0) or 0) > 0:
+            return w
+    # Total ammo crisis — fall back to the cheapest available alternative.
+    for w in ("phalanx", "laser_dew", "iron_dome", "davids_sling", "patriot_pac3", "thaad"):
+        if int(inventory.get(w, 0) or 0) > 0:
+            return w
+    return "iron_dome"
+
+
+def _fallback_plan(analyses: list, weather: dict, inventory: dict) -> dict:
+    """Return a Codex-shaped tactical plan derived from analyses + weather + inventory."""
+    analyses = analyses or []
+    weather = weather or {}
+    inventory = dict(inventory or {})
+    plan_items: list[dict] = []
+    total_cost = 0
+    for a in analyses:
+        if not isinstance(a, dict):
+            continue
+        cls = a.get("threat_class") or a.get("classification") or "drone"
+        weapon = _pick_weapon(cls, inventory)
+        specs = DEFENSE_SYSTEMS.get(weapon, {})
+        kill_rate = float(specs.get("kill_rate", 0.8) or 0.8)
+        wmod = weather_modifier(weapon, weather)
+        kp = max(0.0, min(1.0, kill_rate * wmod))
+        cost = int(specs.get("cost", 0) or 0)
+        intercept_range_km = (specs.get("range_km") or (0, 0))[1]
+        plan_items.append({
+            "threat_id": a.get("threat_id"),
+            "weapon_assigned": weapon,
+            "predicted_kill_probability": round(kp, 3),
+            "estimated_cost_usd": cost,
+            "intercept_range_km": intercept_range_km,
+            "reasoning": (
+                f"{cls} -> {weapon} (kill_rate {kill_rate:.0%} * weather {wmod:.0%} "
+                f"= kp {kp:.0%}); doctrine match for severity "
+                f"{a.get('severity', _SEVERITY_BY_CLASS.get(cls, 6))}."
+            ),
+        })
+        total_cost += cost
+        # Decrement inventory in our local copy so a swarm doesn't all pick the same scarce weapon.
+        if inventory.get(weapon) is not None:
+            inventory[weapon] = max(0, int(inventory[weapon]) - 1)
+    weapons_remaining = inventory
+    return {
+        "engagement_plan": plan_items,
+        "total_estimated_cost": total_cost,
+        "weapons_remaining_after": weapons_remaining,
+        "tactical_notes": "LOCAL FALLBACK ENGAGED - AI service unavailable",
+    }
+
+
+def _fallback_intercept(threat: dict, weapon: str, weapon_specs: dict, wmod: float) -> dict:
+    """Return a Codex-shaped intercept simulation result."""
+    threat = threat or {}
+    specs = weapon_specs or {}
+    kill_rate = float(specs.get("kill_rate", 0.8) or 0.8)
+    kp = max(0.0, min(1.0, kill_rate * float(wmod or 1.0)))
+    distance_km = float(threat.get("distance_km") or 0)
+    speed_kmh = float(threat.get("speed_kmh") or 1)
+    eta_sec = (distance_km / max(speed_kmh, 1)) * 3600.0 if distance_km else 30.0
+    intercept_t = max(5.0, min(eta_sec * 0.6, eta_sec - 2.0))
+    intercept_alt = (specs.get("alt_m") or 10000) * 0.7
+    intercept_dist = max(distance_km * 0.4, 5.0)
+    rolled = random.random()
+    outcome = "kill" if rolled < kp else "miss"
+    timeline = [
+        {"t": 0.0,                         "event": "interceptor_launched", "position": [0, 0, 0]},
+        {"t": round(intercept_t * 0.33, 2), "event": "midcourse_burn",      "position": [0, intercept_alt * 0.5, 0]},
+        {"t": round(intercept_t * 0.66, 2), "event": "terminal_lock",       "position": [0, intercept_alt * 0.85, 0]},
+        {"t": round(intercept_t,        2), "event": outcome,                "position": [0, intercept_alt, 0],
+         "result": outcome},
+    ]
+    return {
+        "outcome": outcome,
+        "intercept_time_seconds": round(intercept_t, 1),
+        "intercept_altitude_m":   int(intercept_alt),
+        "intercept_distance_km":  round(intercept_dist, 1),
+        "final_kill_probability_used": round(kp, 3),
+        "timeline": timeline,
+        "ammunition_used": 1,
+        "next_action": "track_residuals" if outcome == "kill" else "fire_backup_interceptor",
+    }
+
+
+def _fallback_assess(engagements: list, history: dict, inventory: dict, total_spent: int) -> dict:
+    """Return a Codex-shaped after-action report computed from intercept_results."""
+    engagements = engagements or []
+    history = history or {}
+    threats = history.get("threats") or []
+    total = max(len(threats), len(engagements))
+    neutralized = sum(1 for r in engagements
+                      if isinstance(r, dict) and (
+                          r.get("success") or
+                          (isinstance(r.get("outcome"), str) and r["outcome"].lower() in
+                              {"kill", "killed", "neutralized", "success", "hit"})
+                      ))
+    leakers = max(0, total - neutralized)
+    cpk = (int(total_spent) / neutralized) if neutralized else 0
+    kill_rate_pct = (neutralized / total * 100.0) if total else 0.0
+    low_inv = [w for w, n in (inventory or {}).items()
+               if n is not None and DEFENSE_SYSTEMS.get(w, {}).get("inventory")
+               and n <= max(1, DEFENSE_SYSTEMS[w]["inventory"] * 0.2)]
+    return {
+        "summary": {
+            "kill_rate_percent":      round(kill_rate_pct, 1),
+            "total_threats":          total,
+            "neutralized":            neutralized,
+            "leakers":                leakers,
+            "cost_per_kill_usd":      int(cpk),
+            "session_total_cost_usd": int(total_spent),
+        },
+        "tactical_assessment": (
+            f"Local fallback assessment: {neutralized}/{total} neutralized at "
+            f"${int(total_spent):,} total cost. Doctrine-driven weapon match held."
+        ),
+        "lessons_learned": [
+            "AI service degraded; deterministic fallback engaged.",
+            "Maintain layered defense — point + theatre + strategic.",
+        ],
+        "predicted_next_attack": {
+            "likely_within_minutes":  10,
+            "expected_threat_type":   "follow-on swarm",
+            "recommended_posture":    "elevated alert; reload short-range mounts",
+        },
+        "inventory_warning": (
+            f"low stock on {', '.join(low_inv)}" if low_inv else None
+        ),
+        "commander_recommendation": "Maintain current posture; rotate batteries on cycle.",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -224,14 +445,26 @@ _ORIGINALS: dict[str, Any] = {}
 
 def _wrap_radar(original):
     def wrapper(threat: dict) -> dict:
-        out = original(threat)
+        try:
+            out = original(threat)
+        except Exception:
+            out = None
+        if _is_agent_error(out):
+            _emit_fallback("radar_analyst")
+            out = _fallback_radar(threat)
         return _adapt_radar(out, threat.get("id"))
     return wrapper
 
 
 def _wrap_plan(original):
     def wrapper(analyses: list, weather: dict, inventory: dict) -> dict:
-        out = original(analyses, weather, inventory)
+        try:
+            out = original(analyses, weather, inventory)
+        except Exception:
+            out = None
+        if _is_agent_error(out):
+            _emit_fallback("tactical_commander")
+            out = _fallback_plan(analyses, weather, inventory)
         return _adapt_plan(out, analyses)
     return wrapper
 
@@ -244,7 +477,13 @@ def _wrap_intercept(original):
         weapon = assignment.get("weapon", "iron_dome")
         weapon_specs = DEFENSE_SYSTEMS.get(weapon, {})
         wmod = weather_modifier(weapon, weather or {})
-        out = original(threat, weapon, weapon_specs, wmod)
+        try:
+            out = original(threat, weapon, weapon_specs, wmod)
+        except Exception:
+            out = None
+        if _is_agent_error(out):
+            _emit_fallback("intercept_executor")
+            out = _fallback_intercept(threat, weapon, weapon_specs, wmod)
         return _adapt_intercept(out, assignment)
     return wrapper
 
@@ -257,7 +496,13 @@ def _wrap_assess(original):
         engagements = intercept_results
         history: dict = {"threats": threats}
         total_spent = sum(r.get("cost", 0) for r in intercept_results)
-        out = original(engagements, history, inventory, total_spent)
+        try:
+            out = original(engagements, history, inventory, total_spent)
+        except Exception:
+            out = None
+        if _is_agent_error(out):
+            _emit_fallback("battle_assessor")
+            out = _fallback_assess(engagements, history, inventory, total_spent)
         return _adapt_assess(out, threats, intercept_results)
     return wrapper
 

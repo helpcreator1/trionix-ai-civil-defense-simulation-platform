@@ -647,8 +647,9 @@ def render_threat_history(history: list) -> str:
 
 def _run_pipeline_sync(threats: list[dict]):
     loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    agen = stream_defense_pipeline(threats).__aiter__()
     try:
-        agen = stream_defense_pipeline(threats).__aiter__()
         while True:
             try:
                 node, partial = loop.run_until_complete(agen.__anext__())
@@ -656,6 +657,10 @@ def _run_pipeline_sync(threats: list[dict]):
                 break
             yield node, partial
     finally:
+        try:
+            loop.run_until_complete(agen.aclose())
+        except (RuntimeError, GeneratorExit, StopAsyncIteration):
+            pass
         loop.close()
 
 
