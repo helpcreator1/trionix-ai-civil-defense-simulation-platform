@@ -35,7 +35,7 @@ from src.core.locations import (
     compute_origin,
     find_location,
 )
-from src.core.pipeline import stream_defense_pipeline
+from src.core.pipeline import stream_defense_pipeline, stream_intercept_and_assess
 from src.core.threat_generator import THREAT_CLASSES, generate_swarm, generate_threat
 from src.core.weather import get_weather
 from src.ui.map_builder import build_client_trajectory_map_html, build_pakistan_map
@@ -677,10 +677,38 @@ def render_threat_history(history: list) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _run_pipeline_sync(threats: list[dict]):
+def _run_pipeline_sync(threats: list[dict], *, defer_intercept: bool = False):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    agen = stream_defense_pipeline(threats).__aiter__()
+    agen = stream_defense_pipeline(threats, defer_intercept=defer_intercept).__aiter__()
+    try:
+        while True:
+            try:
+                node, partial = loop.run_until_complete(agen.__anext__())
+            except StopAsyncIteration:
+                break
+            yield node, partial
+    finally:
+        try:
+            loop.run_until_complete(agen.aclose())
+        except (RuntimeError, GeneratorExit, StopAsyncIteration):
+            pass
+        try:
+            pending = asyncio.all_tasks(loop)
+            if pending:
+                for t in pending:
+                    t.cancel()
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        except (RuntimeError, asyncio.CancelledError):
+            pass
+        loop.close()
+        asyncio.set_event_loop(None)
+
+
+def _run_intercept_sync(threats: list[dict], engagement_plan: dict, weather: dict):
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    agen = stream_intercept_and_assess(threats, engagement_plan, weather).__aiter__()
     try:
         while True:
             try:
@@ -907,32 +935,24 @@ def _render_defense_recommendation(plan: dict, active: dict | None) -> str:
     threat_label = (active or {}).get("threat_class", "?")
     target_label = (active or {}).get("target_name", "?")
     rationale = primary.get("rationale") or plan.get("summary") or ""
-    tid_e = html_lib.escape(str((active or {}).get("id") or ""), quote=True)
-    ok_banner = ""
+    ready_banner = ""
     if kp >= 0.45:
-        ok_banner = (
-            '<div class="aegis-missile-intercepted">'
-            "MISSILE INTERCEPTED — firing solution committed"
+        ready_banner = (
+            '<div class="aegis-missile-intercepted" style="border-color:#00d4ff;color:#00d4ff;'
+            'text-shadow:0 0 10px rgba(0,212,255,0.6);">'
+            "ENGAGEMENT READY — commit with <b>LAUNCH INTERCEPTOR</b> below (not intercepted yet)"
             "</div>"
         )
-    btn_fire = (
-        f'<button type="button" class="btn-primary" data-aegis-tid="{tid_e}" data-aegis-out="intercept" '
-        'onclick="(function(el){var t=window.parent.document.querySelector(\'#aegis-bus textarea\');if(!t)return;'
-        't.value=JSON.stringify({seq:Date.now()*1000000,commands:[{action:\'aegis_trajectory_outcome\','
-        'payload:{threat_id:el.dataset.aegisTid,outcome:el.dataset.aegisOut}}]});})(this)">'
-        "LAUNCH INTERCEPTOR</button>"
-    )
-    btn_impact = (
-        f'<button type="button" class="btn-secondary" data-aegis-tid="{tid_e}" data-aegis-out="impact" '
-        'onclick="(function(el){var t=window.parent.document.querySelector(\'#aegis-bus textarea\');if(!t)return;'
-        't.value=JSON.stringify({seq:Date.now()*1000000,commands:[{action:\'aegis_trajectory_outcome\','
-        'payload:{threat_id:el.dataset.aegisTid,outcome:el.dataset.aegisOut}}]});})(this)">'
-        "STAND DOWN</button>"
+    commit_hint = (
+        '<p style="color:#9ca3af;font-size:11px;margin:10px 0 0 0;line-height:1.4;">'
+        "After review, use the <b>LAUNCH INTERCEPTOR</b> or <b>STAND DOWN</b> buttons "
+        '<span style="color:#6b7280;">(under DEFENSE MODE, below this panel)</span> '
+        "to arm the firing solution or allow impact.</p>"
     )
 
     return (
         '<div class="defense-result">'
-        f"{ok_banner}"
+        f"{ready_banner}"
         '<h3>DEFENSE RECOMMENDATION</h3>'
         '<table>'
         f'<tr><td>Threat:</td><td>{html_lib.escape(str(threat_label))} -> '
@@ -947,10 +967,8 @@ def _render_defense_recommendation(plan: dict, active: dict | None) -> str:
         f'<tr><td>Cost Savings vs THAAD:</td><td><span class="ok">${savings:,}</span></td></tr>'
         '</table>'
         f'<div style="margin-top:8px; color:#9ca3af; font-style:italic;">{html_lib.escape(str(rationale))[:240]}</div>'
-        '<div class="action-buttons">'
-        f"{btn_fire}{btn_impact}"
-        '</div>'
-        '</div>'
+        f"{commit_hint}"
+        "</div>"
     )
 
 
@@ -1020,6 +1038,7 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
             render_active_threat_banner(None),
             feed_out,
             sess,
+            None,
         )
         return
 
@@ -1027,7 +1046,6 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
     threats_by_id = {threat["id"]: threat}
     base = dict(sess)
     base["detected"] += 1
-    wave_n, wave_l, wave_c = 0, 0, 0
 
     # Initial transmission card (prepend — accumulate with prior log)
     intro = (
@@ -1071,62 +1089,25 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
         render_active_threat_banner(threat),
         feed_html,
         gr.update(),
+        gr.update(),
     )
     bus = _bus_payload([])
 
-    # ---- Run the LangGraph pipeline (no per-frame map reload) ----
+    # ---- Detection / planning only (intercept held until DEFENSE commit) ----
     pending_cmds: list[dict] = []
-    intercept_records: list[dict] = []
-    for node, partial in _run_pipeline_sync(threats):
+    last_plan: dict = {}
+    last_weather: dict = {}
+    for node, partial in _run_pipeline_sync(threats, defer_intercept=True):
         feed_html = _agent_card_html(node, partial, threats_by_id) + feed_html
-
-        if node == "intercept_executor":
-            results = partial.get("intercept_results", []) or []
-            for r in results:
-                intercept_records.append(r)
-                tid = r.get("threat_id")
-                weapon = r.get("weapon", "iron_dome")
-                bat = battery_for_weapon(weapon)
-                if bat:
-                    pending_cmds.append({
-                        "action": "launch_interceptor",
-                        "payload": {"battery_lat": bat["lat"], "battery_lng": bat["lng"],
-                                    "threat_id": tid, "weapon": weapon},
-                    })
-                if r.get("success"):
-                    pending_cmds.append({"action": "remove_contact", "payload": {"id": tid}})
-                    pending_cmds.append({
-                        "action": "aegis_trajectory_outcome",
-                        "payload": {"threat_id": tid, "outcome": "intercept"},
-                    })
-                    wave_n += 1
-                else:
-                    pending_cmds.append({
-                        "action": "aegis_trajectory_outcome",
-                        "payload": {"threat_id": tid, "outcome": "impact"},
-                    })
-                    wave_l += 1
-                wave_c += int(r.get("cost", 0) or 0)
-                inventory = get_inventory()
-        elif node == "battle_assessor":
-            rep = partial.get("final_report", {}) or {}
-            n2 = rep.get("neutralized")
-            l2 = rep.get("leakers")
-            c2 = rep.get("total_cost")
-            if n2 is not None:
-                wave_n = int(n2)
-            if l2 is not None:
-                wave_l = int(l2)
-            if c2 is not None:
-                wave_c = int(c2)
-            inventory = get_inventory()
-
+        if node == "weather_intel":
+            last_weather = dict(partial.get("weather") or {})
+        elif node == "tactical_commander":
+            last_plan = dict(partial.get("engagement_plan") or {})
         frame_cmds = pending_cmds
         pending_cmds = []
         bus = _bus_payload(frame_cmds)
-        status_bar = render_status_bar(
-            _session_status_payload(base, wave_n, wave_l, wave_c, inventory),
-        )
+        inventory = get_inventory()
+        status_bar = render_status_bar(_session_status_payload(base, 0, 0, 0, inventory))
         yield (
             feed_html, map_html, bus, nav, status_bar,
             render_arsenal(inventory), render_threat_history(new_history),
@@ -1134,17 +1115,21 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
             render_active_threat_banner(threat),
             feed_html,
             gr.update(),
+            gr.update(),
         )
 
+    inventory = get_inventory()
     map_html = _iframe(
-        build_pakistan_map(threats=threats, intercepts=intercept_records, inventory=inventory),
+        build_pakistan_map(threats=threats, intercepts=[], inventory=inventory),
         height=540, elem_id="aegis-map-frame",
     )
     nav = render_top_nav("DEFCON-3", "amber")
     session_out = dict(base)
-    session_out["neutralized"] += wave_n
-    session_out["leaked"] += wave_l
-    session_out["cost"] += wave_c
+    pending_payload = {
+        "threats": list(threats),
+        "engagement_plan": last_plan,
+        "weather": last_weather,
+    }
     yield (
         feed_html, map_html, _bus_payload([]), nav,
         render_status_bar({**session_out, "inventory": inventory}),
@@ -1153,11 +1138,13 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
         render_active_threat_banner(threat),
         feed_html,
         session_out,
+        pending_payload,
     )
 
 
-def handle_defense(active_threat):
-    """DEFENSE MODE: step animation, tactical plan, optional bus command for map player."""
+def handle_defense(active_threat, pending_raw):
+    """DEFENSE MODE: step animation + recommendation from attack-phase plan when available."""
+    pending = pending_raw if isinstance(pending_raw, dict) else None
     if not active_threat:
         yield (
             _defense_steps_html(
@@ -1182,44 +1169,33 @@ def handle_defense(active_threat):
         done.append(step)
         yield (_defense_steps_html(done, None), gr.update())
 
-    weather = get_weather()
-    inventory = get_inventory()
-    severity = 9 if active_threat.get("threat_class") in {"icbm", "hypersonic", "ballistic"} else 6
-    analyses = [{
-        "threat_id": active_threat.get("id"),
-        "threat_class": active_threat.get("threat_class"),
-        "classification": active_threat.get("threat_class"),
-        "severity": severity,
-        "time_to_impact_seconds": active_threat.get("eta_sec"),
-        "confidence": 0.9,
-        "recommended_response_layer": "air defense",
-        "reasoning": "Phase-2 defense-mode synthesised analysis (origin + class fixed by user).",
-    }]
-    try:
-        from src.agents import tactical_commander
-        plan = tactical_commander.plan_engagement(analyses, weather, inventory)
-    except Exception as exc:
-        plan = {"assignments": [], "summary": f"agent error: {exc}"}
-
-    assigns = (plan or {}).get("assignments") or []
-    bus_cmds: list[dict] = []
-    if assigns:
-        kp0 = assigns[0].get("predicted_kill_probability")
-        if kp0 is None:
-            wpn = assigns[0].get("weapon", "iron_dome")
-            kp0 = DEFENSE_SYSTEMS.get(wpn, {}).get("kill_rate", 0.0)
-        if float(kp0 or 0) >= 0.45:
-            bus_cmds.append({
-                "action": "aegis_trajectory_outcome",
-                "payload": {
-                    "threat_id": str(active_threat.get("id") or ""),
-                    "outcome": "intercept",
-                },
-            })
+    stored_plan = (pending or {}).get("engagement_plan") if pending else None
+    assignments = (stored_plan or {}).get("assignments") if stored_plan else None
+    if assignments:
+        plan = stored_plan
+    else:
+        weather = get_weather()
+        inventory = get_inventory()
+        severity = 9 if active_threat.get("threat_class") in {"icbm", "hypersonic", "ballistic"} else 6
+        analyses = [{
+            "threat_id": active_threat.get("id"),
+            "threat_class": active_threat.get("threat_class"),
+            "classification": active_threat.get("threat_class"),
+            "severity": severity,
+            "time_to_impact_seconds": active_threat.get("eta_sec"),
+            "confidence": 0.9,
+            "recommended_response_layer": "air defense",
+            "reasoning": "Phase-2 defense-mode synthesised analysis (origin + class fixed by user).",
+        }]
+        try:
+            from src.agents import tactical_commander
+            plan = tactical_commander.plan_engagement(analyses, weather, inventory)
+        except Exception as exc:
+            plan = {"assignments": [], "summary": f"agent error: {exc}"}
 
     yield (
         _render_defense_recommendation(plan, active_threat),
-        _bus_payload(bus_cmds) if bus_cmds else gr.update(),
+        gr.update(),
     )
 
 
@@ -1280,7 +1256,6 @@ def handle_launch(
     sess = _norm_session_stats(session_stats)
     base = dict(sess)
     base["detected"] += len(threats)
-    wave_n, wave_l, wave_c = 0, 0, 0
     inventory = get_inventory()
     feed_html = pri
 
@@ -1330,21 +1305,25 @@ def handle_launch(
 
     nav = render_top_nav("DEFCON-2", "red")
     status_bar = render_status_bar(_session_status_payload(base, 0, 0, 0, inventory))
+    primary = threats[0] if threats else None
 
     yield (
         feed_html, map_html, bus, nav, status_bar,
         render_arsenal(inventory), render_threat_history(new_history),
         new_history,
+        primary,
+        render_active_threat_banner(primary),
         feed_html,
+        gr.update(),
         gr.update(),
     )
 
-    # Stream pipeline
-    intercept_count = 0
+    # Planning only — intercepts commit via DEFENSE / LAUNCH INTERCEPTOR
     pending_cmds: list[dict] = []
-    intercept_records: list[dict] = []
+    last_plan: dict = {}
+    last_weather: dict = {}
 
-    for node, partial in _run_pipeline_sync(threats):
+    for node, partial in _run_pipeline_sync(threats, defer_intercept=True):
         # region agent log
         _debug_log(
             "pre-audit",
@@ -1356,79 +1335,44 @@ def handle_launch(
                 "partial_keys": sorted((partial or {}).keys()),
                 "assignment_count": len(((partial or {}).get("engagement_plan") or {}).get("assignments", []))
                 if node == "tactical_commander" else None,
-                "intercept_count": len((partial or {}).get("intercept_results", []))
-                if node == "intercept_executor" else None,
-                "report_keys": sorted(((partial or {}).get("final_report") or {}).keys())
-                if node == "battle_assessor" else None,
+                "intercept_count": None,
+                "report_keys": None,
             },
         )
         # endregion
         feed_html = _agent_card_html(node, partial, threats_by_id) + feed_html
-
-        if node == "intercept_executor":
-            results = partial.get("intercept_results", []) or []
-            for r in results:
-                intercept_records.append(r)
-                tid = r.get("threat_id")
-                weapon = r.get("weapon", "iron_dome")
-                bat = battery_for_weapon(weapon)
-                # Push interceptor launch
-                if bat:
-                    pending_cmds.append({
-                        "action": "launch_interceptor",
-                        "payload": {
-                            "battery_lat": bat["lat"], "battery_lng": bat["lng"],
-                            "threat_id": tid, "weapon": weapon,
-                        },
-                    })
-                # Update radar contact (tracked or removed)
-                if r.get("success"):
-                    pending_cmds.append({"action": "remove_contact", "payload": {"id": tid}})
-                    wave_n += 1
-                else:
-                    wave_l += 1
-                wave_c += int(r.get("cost", 0) or 0)
-                intercept_count += 1
-                # Inventory snapshot
-                inventory = get_inventory()
-
-        elif node == "battle_assessor":
-            rep = partial.get("final_report", {}) or {}
-            # Trust the assessor's tally if present
-            n2 = rep.get("neutralized")
-            l2 = rep.get("leakers")
-            c2 = rep.get("total_cost")
-            if n2 is not None:
-                wave_n = int(n2)
-            if l2 is not None:
-                wave_l = int(l2)
-            if c2 is not None:
-                wave_c = int(c2)
-            inventory = get_inventory()
-
+        if node == "weather_intel":
+            last_weather = dict(partial.get("weather") or {})
+        elif node == "tactical_commander":
+            last_plan = dict(partial.get("engagement_plan") or {})
+        pending_cmds = []
         bus = _bus_payload(pending_cmds)
-        status_bar = render_status_bar(
-            _session_status_payload(base, wave_n, wave_l, wave_c, inventory),
-        )
+        inventory = get_inventory()
+        status_bar = render_status_bar(_session_status_payload(base, 0, 0, 0, inventory))
 
         yield (
             feed_html, map_html, bus, nav, status_bar,
             render_arsenal(inventory), render_threat_history(new_history),
             new_history,
+            primary,
+            render_active_threat_banner(primary),
             feed_html,
+            gr.update(),
             gr.update(),
         )
 
-    # Final pass — re-render map with intercept outcomes and update DEFCON
+    inventory = get_inventory()
     map_html = _iframe(
-        build_pakistan_map(threats=threats, intercepts=intercept_records, inventory=inventory),
+        build_pakistan_map(threats=threats, intercepts=[], inventory=inventory),
         height=540, elem_id="aegis-map-frame",
     )
     nav = render_top_nav("DEFCON-3", "amber")
     session_out = dict(base)
-    session_out["neutralized"] += wave_n
-    session_out["leaked"] += wave_l
-    session_out["cost"] += wave_c
+    pending_payload = {
+        "threats": list(threats),
+        "engagement_plan": last_plan,
+        "weather": last_weather,
+    }
     status_bar = render_status_bar({**session_out, "inventory": inventory})
     # region agent log
     _debug_log(
@@ -1441,7 +1385,7 @@ def handle_launch(
             "neutralized": session_out["neutralized"],
             "leaked": session_out["leaked"],
             "total_cost": session_out["cost"],
-            "intercept_records": len(intercept_records),
+            "intercept_records": 0,
             "inventory": inventory,
         },
     )
@@ -1450,8 +1394,202 @@ def handle_launch(
         feed_html, map_html, bus, nav, status_bar,
         render_arsenal(inventory), render_threat_history(new_history),
         new_history,
+        primary,
+        render_active_threat_banner(primary),
         feed_html,
         session_out,
+        pending_payload,
+    )
+
+
+def handle_commit_intercept(pending_raw, session_stats, feed_accum):
+    """Run intercept + assessor for a pending attack/swarm; drives bus + session tallies."""
+    pri = feed_accum or ""
+    pending = pending_raw if isinstance(pending_raw, dict) else None
+    base = _norm_session_stats(session_stats)
+    if not pending or not pending.get("threats"):
+        err = (
+            '<div class="agent-card" style="border-left-color:#ff0033;">'
+            '<div class="head"><span class="badge" style="color:#ff0033;">[ERR] COMMIT</span>'
+            f'<span class="ts">{_ts()}</span></div>'
+            '<div class="body">No pending engagement — launch ATTACK or SWARM first.</div></div>'
+        )
+        inv = get_inventory()
+        nav = render_top_nav("DEFCON-3", "amber")
+        yield (
+            err + pri,
+            gr.update(),
+            _bus_payload([]),
+            nav,
+            render_status_bar({**base, "inventory": inv}),
+            render_arsenal(inv),
+            gr.update(),
+            pending_raw,
+            err + pri,
+        )
+        return
+
+    threats = pending["threats"]
+    plan = pending.get("engagement_plan") or {}
+    weather = pending.get("weather") or get_weather()
+    threats_by_id = {t["id"]: t for t in threats}
+    intro = (
+        '<div class="agent-card" style="border-left-color:#00ff41;">'
+        f'<div class="head"><span class="badge" style="color:#00ff41;border:1px solid #00ff4188;">'
+        f'[CMD] INTERCEPT COMMIT</span><span class="ts">{_ts()}</span></div>'
+        f'<div class="body">Executing stored firing solution for <span class="v">{len(threats)}</span> track(s).</div>'
+        "</div>"
+    )
+    feed_html = intro + pri
+    nav = render_top_nav("DEFCON-2", "red")
+    wave_n, wave_l, wave_c = 0, 0, 0
+    pending_cmds: list[dict] = []
+    intercept_records: list[dict] = []
+    map_html = gr.update()
+
+    for node, partial in _run_intercept_sync(threats, plan, weather):
+        feed_html = _agent_card_html(node, partial, threats_by_id) + feed_html
+        if node == "intercept_executor":
+            results = partial.get("intercept_results", []) or []
+            for r in results:
+                intercept_records.append(r)
+                tid = r.get("threat_id")
+                weapon = r.get("weapon", "iron_dome")
+                bat = battery_for_weapon(weapon)
+                if bat:
+                    pending_cmds.append({
+                        "action": "launch_interceptor",
+                        "payload": {
+                            "battery_lat": bat["lat"],
+                            "battery_lng": bat["lng"],
+                            "threat_id": tid,
+                            "weapon": weapon,
+                        },
+                    })
+                if r.get("success"):
+                    pending_cmds.append({"action": "remove_contact", "payload": {"id": tid}})
+                    pending_cmds.append({
+                        "action": "aegis_trajectory_outcome",
+                        "payload": {"threat_id": tid, "outcome": "intercept"},
+                    })
+                    wave_n += 1
+                else:
+                    pending_cmds.append({
+                        "action": "aegis_trajectory_outcome",
+                        "payload": {"threat_id": tid, "outcome": "impact"},
+                    })
+                    wave_l += 1
+                wave_c += int(r.get("cost", 0) or 0)
+        elif node == "battle_assessor":
+            rep = partial.get("final_report", {}) or {}
+            n2 = rep.get("neutralized")
+            l2 = rep.get("leakers")
+            c2 = rep.get("total_cost")
+            if n2 is not None:
+                wave_n = int(n2)
+            if l2 is not None:
+                wave_l = int(l2)
+            if c2 is not None:
+                wave_c = int(c2)
+        bus = _bus_payload(pending_cmds)
+        pending_cmds = []
+        inv = get_inventory()
+        status_bar = render_status_bar(
+            _session_status_payload(base, wave_n, wave_l, wave_c, inv),
+        )
+        yield (
+            feed_html,
+            map_html,
+            bus,
+            nav,
+            status_bar,
+            render_arsenal(inv),
+            gr.update(),
+            gr.update(),
+            feed_html,
+        )
+
+    inv = get_inventory()
+    map_html = _iframe(
+        build_pakistan_map(threats=threats, intercepts=intercept_records, inventory=inv),
+        height=540,
+        elem_id="aegis-map-frame",
+    )
+    nav = render_top_nav("DEFCON-3", "amber")
+    session_out = dict(base)
+    session_out["neutralized"] += wave_n
+    session_out["leaked"] += wave_l
+    session_out["cost"] += wave_c
+    yield (
+        feed_html,
+        map_html,
+        _bus_payload([]),
+        nav,
+        render_status_bar({**session_out, "inventory": inv}),
+        render_arsenal(inv),
+        session_out,
+        None,
+        feed_html,
+    )
+
+
+def handle_stand_down(pending_raw, session_stats, feed_accum):
+    """Abandon pending wave: impact visuals + leak tally, no agent intercept."""
+    pri = feed_accum or ""
+    pending = pending_raw if isinstance(pending_raw, dict) else None
+    base = _norm_session_stats(session_stats)
+    threats = (pending or {}).get("threats") or []
+    if not threats:
+        err = (
+            '<div class="agent-card" style="border-left-color:#ffb800;">'
+            '<div class="head"><span class="badge" style="color:#ffb800;">[WARN]</span>'
+            f'<span class="ts">{_ts()}</span></div>'
+            '<div class="body">Nothing to stand down — no pending engagement.</div></div>'
+        )
+        inv = get_inventory()
+        nav = render_top_nav("DEFCON-3", "amber")
+        return (
+            err + pri,
+            gr.update(),
+            _bus_payload([]),
+            nav,
+            render_status_bar({**base, "inventory": inv}),
+            render_arsenal(inv),
+            gr.update(),
+            pending_raw,
+            err + pri,
+        )
+    cmds: list[dict] = []
+    for t in threats:
+        tid = str(t.get("id", ""))
+        cmds.append({
+            "action": "aegis_trajectory_outcome",
+            "payload": {"threat_id": tid, "outcome": "impact"},
+        })
+        cmds.append({"action": "remove_contact", "payload": {"id": tid}})
+    bus = _bus_payload(cmds)
+    session_out = dict(base)
+    session_out["leaked"] += len(threats)
+    inv = get_inventory()
+    card = (
+        '<div class="agent-card" style="border-left-color:#ff0033;">'
+        f'<div class="head"><span class="badge" style="color:#ff0033;">[CMD] STAND DOWN</span>'
+        f'<span class="ts">{_ts()}</span></div>'
+        f'<div class="body">Wave written off — <span class="v">{len(threats)}</span> impact(s) simulated.</div>'
+        "</div>"
+    )
+    feed_out = card + pri
+    nav = render_top_nav("DEFCON-3", "amber")
+    return (
+        feed_out,
+        gr.update(),
+        bus,
+        nav,
+        render_status_bar({**session_out, "inventory": inv}),
+        render_arsenal(inv),
+        session_out,
+        None,
+        feed_out,
     )
 
 
@@ -1467,8 +1605,11 @@ def handle_reset(history, session_stats):
         render_arsenal(inventory),
         render_threat_history(history or []),
         history or [],
+        None,
+        render_active_threat_banner(None),
         "",
         sess,
+        None,
     )
 
 
@@ -1548,6 +1689,8 @@ def build_app() -> gr.Blocks:
         session_stats_state = gr.State(
             {"detected": 0, "neutralized": 0, "leaked": 0, "cost": 0},
         )
+        pending_intercept_state = gr.State(None)
+
         # Hidden bus
         bus = gr.Textbox(value="", elem_id="aegis-bus", visible=True)
 
@@ -1597,6 +1740,16 @@ def build_app() -> gr.Blocks:
                         defense_banner = gr.HTML(value=render_active_threat_banner(None))
                         defend_btn = gr.Button("ANALYZE & DEFEND",
                                                elem_classes=["aegis-launch-btn"])
+                        commit_intercept_btn = gr.Button(
+                            "LAUNCH INTERCEPTOR",
+                            elem_classes=["aegis-launch-btn"],
+                            elem_id="aegis-commit-intercept",
+                        )
+                        stand_down_btn = gr.Button(
+                            "STAND DOWN (allow impact)",
+                            variant="secondary",
+                            elem_id="aegis-stand-down",
+                        )
                         defense_status = gr.HTML(
                             value=_defense_steps_html(["Standby — awaiting active threat."], None),
                             elem_id="aegis-defense-status",
@@ -1683,6 +1836,17 @@ def build_app() -> gr.Blocks:
             return gr.update(choices=opts, value=(opts[0] if opts else None))
         country_dd.change(_cascade_origins, inputs=[country_dd], outputs=[origin_loc_dd])
 
+        COMMON_OUTPUTS_AFTER_HISTORY = [
+            feed_html, map_html, bus, nav, status_bar_html,
+            arsenal_html, history_html, history_state,
+            active_threat_state, defense_banner, feed_accum_state,
+            session_stats_state, pending_intercept_state,
+        ]
+        COMMIT_OUTPUTS = [
+            feed_html, map_html, bus, nav, status_bar_html,
+            arsenal_html, session_stats_state, pending_intercept_state, feed_accum_state,
+        ]
+
         # ATTACK MODE — slow-mo trajectory + pipeline stream.
         launch_btn.click(
             handle_attack,
@@ -1690,12 +1854,7 @@ def build_app() -> gr.Blocks:
                 threat_dd, country_dd, origin_loc_dd, target_dd, speed_slider,
                 history_state, feed_accum_state, session_stats_state,
             ],
-            outputs=[
-                feed_html, map_html, bus, nav, status_bar_html,
-                arsenal_html, history_html, history_state,
-                active_threat_state, defense_banner, feed_accum_state,
-                session_stats_state,
-            ],
+            outputs=COMMON_OUTPUTS_AFTER_HISTORY,
             concurrency_limit=1,
         )
 
@@ -1708,22 +1867,14 @@ def build_app() -> gr.Blocks:
                 threat_dd, target_dd, speed_slider, history_state,
                 country_dd, origin_loc_dd, feed_accum_state, session_stats_state,
             ],
-            outputs=[
-                feed_html, map_html, bus, nav, status_bar_html,
-                arsenal_html, history_html, history_state, feed_accum_state,
-                session_stats_state,
-            ],
+            outputs=COMMON_OUTPUTS_AFTER_HISTORY,
             concurrency_limit=1,
         )
 
         reset_btn.click(
             handle_reset,
             inputs=[history_state, session_stats_state],
-            outputs=[
-                feed_html, map_html, bus, nav, status_bar_html,
-                arsenal_html, history_html, history_state, feed_accum_state,
-                session_stats_state,
-            ],
+            outputs=COMMON_OUTPUTS_AFTER_HISTORY,
         )
 
         start_now_btn.click(
@@ -1735,9 +1886,22 @@ def build_app() -> gr.Blocks:
         # DEFENSE MODE — animated calculation steps then recommendation card.
         defend_btn.click(
             handle_defense,
-            inputs=[active_threat_state],
+            inputs=[active_threat_state, pending_intercept_state],
             outputs=[defense_status, bus],
             concurrency_limit=1,
+        )
+
+        commit_intercept_btn.click(
+            handle_commit_intercept,
+            inputs=[pending_intercept_state, session_stats_state, feed_accum_state],
+            outputs=COMMIT_OUTPUTS,
+            concurrency_limit=1,
+        )
+
+        stand_down_btn.click(
+            handle_stand_down,
+            inputs=[pending_intercept_state, session_stats_state, feed_accum_state],
+            outputs=COMMIT_OUTPUTS,
         )
 
         # Boot dispatcher JS once on load.

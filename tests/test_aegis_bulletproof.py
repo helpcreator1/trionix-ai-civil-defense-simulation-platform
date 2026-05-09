@@ -127,7 +127,7 @@ class BulletproofPipelineTests(unittest.TestCase):
         self.assertNotIn("stub", summary)
         self.assertGreaterEqual(int(rep.get("neutralized") or 0), 1)
 
-    def test_handle_attack_last_yield_neutralized(self):
+    def test_handle_attack_defers_neutralized_until_commit(self):
         app = self._app
         with _patch_rng(), patch("app.time.sleep", lambda *a, **k: None):
             gen = app.handle_attack(
@@ -153,6 +153,43 @@ class BulletproofPipelineTests(unittest.TestCase):
             status_bar,
         )
         self.assertIsNotNone(m, f"status bar missing NEUTRALIZED cell: {status_bar[:400]}")
+        self.assertEqual(int(m.group(1)), 0)
+
+    def test_handle_commit_neutralized_after_attack(self):
+        """Intercept tallies apply only after explicit LAUNCH INTERCEPTOR."""
+        app = self._app
+        with _patch_rng(), patch("app.time.sleep", lambda *a, **k: None):
+            gen = app.handle_attack(
+                "Cruise Missile",
+                "India",
+                "Amritsar Air Base",
+                "Faisal Mosque (Islamabad)",
+                1.0,
+                [],
+                "",
+                {},
+            )
+            last = None
+            with _suppress_upstream_warnings():
+                for y in gen:
+                    last = y
+        self.assertIsNotNone(last)
+        pending = last[12]
+        self.assertIsInstance(pending, dict)
+        self.assertTrue(pending.get("threats"))
+        feed_accum = last[10]
+        session_stats = last[11]
+        last2 = None
+        with _patch_rng():
+            for y in app.handle_commit_intercept(pending, session_stats, feed_accum):
+                last2 = y
+        self.assertIsNotNone(last2)
+        status_bar = last2[4]
+        m = re.search(
+            r'class="label">NEUTRALIZED</div>\s*<div class="value">(\d+)</div>',
+            status_bar,
+        )
+        self.assertIsNotNone(m)
         self.assertGreaterEqual(int(m.group(1)), 1)
 
     def test_handle_defense_recommendation(self):
@@ -169,7 +206,7 @@ class BulletproofPipelineTests(unittest.TestCase):
         self.assertIsNotNone(threat)
         with patch("app.time.sleep", lambda *a, **k: None):
             final = None
-            for duo in app.handle_defense(threat):
+            for duo in app.handle_defense(threat, None):
                 final = duo
         self.assertIsNotNone(final)
         html = final[0]
@@ -211,6 +248,8 @@ class BulletproofPipelineTests(unittest.TestCase):
                         time.sleep(0.25)
                 self.assertIn("ATTACK MODE", body)
                 self.assertIn("DEFENSE MODE", body)
+                self.assertIn("LAUNCH INTERCEPTOR", body)
+                self.assertIn("STAND DOWN", body)
             finally:
                 demo.close()
 
