@@ -286,8 +286,11 @@ def _build_graph():
     graph.add_edge(START, "weather_intel")
 
     # tactical_commander joins on radar_analyst (all sends) + weather_intel.
-    graph.add_edge("radar_analyst", "tactical_commander")
-    graph.add_edge("weather_intel", "tactical_commander")
+    # The list-source form makes this an explicit barrier — tactical_commander
+    # only fires after BOTH upstream branches have fully completed, which avoids
+    # an eager-fire race where the Send fan-out into radar_analyst hadn't yet
+    # finished aggregating into state["radar_analyses"].
+    graph.add_edge(["radar_analyst", "weather_intel"], "tactical_commander")
 
     # tactical_commander fans out per assignment to intercept_executor.
     graph.add_conditional_edges(
