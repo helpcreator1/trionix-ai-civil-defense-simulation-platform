@@ -518,6 +518,32 @@ def great_circle_path(
     return pts
 
 
+# Real time-to-target is compressed for the Leaflet player so cross-country
+# flights stay watchable (roughly ``real_seconds / DEFAULT_TRAJECTORY_TIME_COMPRESS``).
+DEFAULT_TRAJECTORY_TIME_COMPRESS = 96.0
+
+
+def trajectory_animation_duration_ms(
+    origin_lat: float,
+    origin_lng: float,
+    target_lat: float,
+    target_lng: float,
+    speed_kmh: float,
+    *,
+    time_compress: float = DEFAULT_TRAJECTORY_TIME_COMPRESS,
+    min_ms: int = 26_000,
+    max_ms: int = 600_000,
+) -> tuple[int, float]:
+    """Return ``(animation_duration_ms, real_eta_minutes)`` from great-circle distance."""
+    dist_km = haversine(origin_lat, origin_lng, target_lat, target_lng)
+    v = max(45.0, float(speed_kmh))
+    real_sec = (dist_km / v) * 3600.0
+    real_eta_min = real_sec / 60.0
+    tc = max(12.0, float(time_compress))
+    anim_ms = int((real_sec / tc) * 1000.0)
+    return max(min_ms, min(max_ms, anim_ms)), real_eta_min
+
+
 def get_threat_speed(threat_class: str) -> int:
     """Return a representative km/h for the threat class (midpoint of its range)."""
     spec = THREAT_CLASSES.get(threat_class, {})
@@ -782,15 +808,32 @@ def build_client_trajectory_map_html(
     threat_id: str = "",
     *,
     path_resolution: int = 192,
-    duration_ms: int = 8800,
+    speed_kmh: float | None = None,
+    duration_ms: int | None = None,
+    time_compress: float = DEFAULT_TRAJECTORY_TIME_COMPRESS,
     inventory: Optional[dict] = None,
 ) -> str:
     """Standalone Leaflet map: one iframe, client RAF animation (no Gradio re-yields).
 
-    Lines/geodesic track the basemap on zoom; arrow glyph scales with zoom level.
-    Listens for ``postMessage`` commands ``{action: 'aegis_trajectory_outcome', ...}``.
+    Animation length follows ``distance / speed`` (time-compressed vs real ETA). Lines
+    track the basemap on zoom; arrow glyph scales with zoom level. Listens for
+    ``postMessage`` commands ``{action: 'aegis_trajectory_outcome', ...}``.
     """
     del inventory  # reserved — battery rings use static DEFENSE_BATTERIES
+    spd = float(speed_kmh) if speed_kmh is not None else float(get_threat_speed(threat_class))
+    if duration_ms is None:
+        duration_ms, real_eta_min = trajectory_animation_duration_ms(
+            origin_lat,
+            origin_lng,
+            target_lat,
+            target_lng,
+            spd,
+            time_compress=time_compress,
+        )
+    else:
+        dist_km = haversine(origin_lat, origin_lng, target_lat, target_lng)
+        v = max(45.0, spd)
+        real_eta_min = ((dist_km / v) * 3600.0) / 60.0
     path = great_circle_path(origin_lat, origin_lng, target_lat, target_lng, path_resolution)
     (cen_lat, cen_lng), zoom = _static_viewport_for_engagement(
         origin_lat, origin_lng, target_lat, target_lng,
@@ -808,6 +851,11 @@ def build_client_trajectory_map_html(
     batteries_json = json.dumps(bats)
     tid_js = json.dumps(str(threat_id or ""))
     cls_js = json.dumps(str(threat_class or "?"))
+    hud_meta = (
+        f"nominal {spd:.0f} km/h · real ETA ≈ {real_eta_min:.1f} min "
+        f"(playback ~{time_compress:.0f}× faster than real time)"
+    )
+    hud_meta_js = json.dumps(hud_meta)
 
     # templating without f-string brace conflicts
     return """<!DOCTYPE html>
@@ -820,7 +868,7 @@ html,body{margin:0;padding:0;height:100%;background:#0a0e14;overflow:hidden;}
   position:fixed;z-index:800;top:10px;left:50%;transform:translateX(-50%);
   font:11px 'JetBrains Mono',ui-monospace,monospace;color:#00d4ff;
   background:rgba(10,14,20,0.92);border:1px solid #00d4ff88;padding:8px 12px;border-radius:4px;
-  pointer-events:none;white-space:nowrap;
+  pointer-events:none;white-space:normal;max-width:min(520px,92vw);text-align:center;line-height:1.35;
 }
 .aegis-toast{
   position:fixed;z-index:900;bottom:18px;left:50%;transform:translateX(-50%);
@@ -838,7 +886,8 @@ html,body{margin:0;padding:0;height:100%;background:#0a0e14;overflow:hidden;}
 }
 </style></head><body>
 <div id="map"></div>
-<div class="aegis-hud" id="hud">INCOMING · <span id="hClass"></span> · <span id="hDist">—</span></div>
+<div class="aegis-hud" id="hud"><div id="hLine1">INCOMING · <span id="hClass"></span> · <span id="hDist">—</span></div>
+<div id="hMeta" style="font-size:10px;color:#8ecfff;margin-top:6px;opacity:.92"></div></div>
 <div class="aegis-toast ok" id="toastOk">MISSILE INTERCEPTED</div>
 <div class="aegis-toast bad" id="toastBad">TARGET IMPACT — defensive window missed</div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -853,6 +902,7 @@ const BORDER = """ + border_json + """;
 const BATS = """ + batteries_json + """;
 const THREAT_ID =  """ + tid_js + """;
 const THREAT_CLASS = """ + cls_js + """;
+const HUDMETA = """ + hud_meta_js + """;
 
 function haversineKm(a,b){
   const R=6371, p1=Math.PI*a[0]/180, p2=Math.PI*b[0]/180;
@@ -926,7 +976,8 @@ function onIntercept(){
   fullLine.setStyle({opacity:0.15});
   L.polyline([[p[0],p[1]],[TGT[0],TGT[1]]],{color:'#00d4ff',weight:2,dashArray:'4 6',opacity:0.85}).addTo(map);
   document.getElementById('toastOk').classList.add('show');
-  document.getElementById('hud').textContent='INTERCEPT CONFIRMED';
+  document.getElementById('hLine1').innerHTML='<span style="color:#00ff41;font-weight:700">INTERCEPT CONFIRMED</span>';
+  document.getElementById('hMeta').textContent=HUDMETA;
   map.once('click',()=>{}); // keep map live
 }
 function runImpactGlow(){
@@ -962,9 +1013,10 @@ function tick(ts){
   const rem=haversineKm(p,TGT);
   document.getElementById('hDist').textContent=rem.toFixed(0)+' km to target';
   document.getElementById('hClass').textContent=THREAT_CLASS;
+  document.getElementById('hMeta').textContent=HUDMETA;
   raf=requestAnimationFrame(tick);
 }
-function go(){ running=true; t0=0; raf=requestAnimationFrame(tick); }
+function go(){ running=true; t0=0; raf=requestAnimationFrame(tick); document.getElementById('hMeta').textContent=HUDMETA; }
 
 window.addEventListener('message',(e)=>{
   const d=e.data;

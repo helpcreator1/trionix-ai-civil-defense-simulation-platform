@@ -1037,6 +1037,7 @@ def handle_attack(threat_label, origin_country, origin_loc, target_label, speed_
         threat["target_lng"],
         threat["threat_class"],
         str(threat.get("id", "")),
+        speed_kmh=float(threat.get("speed_kmh") or 0),
         inventory=inventory,
     )
     map_html = _iframe(traj_html, height=540, elem_id="aegis-map-frame")
@@ -1537,8 +1538,11 @@ def build_app() -> gr.Blocks:
                             label="Target Location", elem_id="aegis-target-dd",
                         )
                         speed_slider = gr.Slider(
-                            minimum=0.5, maximum=2.0, value=1.0, step=0.05,
-                            label="Speed Override (x normal)",
+                            minimum=0.5,
+                            maximum=2.0,
+                            value=1.0,
+                            step=0.05,
+                            label="Threat speed multiplier (× class cruise / transit speed)",
                         )
                         launch_btn = gr.Button("LAUNCH ATTACK", elem_classes=["aegis-launch-btn"])
                         swarm_btn = gr.Button("SWARM ATTACK (20)", elem_classes=["aegis-swarm-btn"])
