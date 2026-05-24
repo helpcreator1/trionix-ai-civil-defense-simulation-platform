@@ -1,10 +1,12 @@
 import json
 
-from openai import OpenAI
-from dotenv import load_dotenv
-
-load_dotenv()
-client = OpenAI()
+from src.agents._runtime import (
+    AGENT_MODEL,
+    api_disabled_reason,
+    make_client,
+    missing_required,
+    parse_json_response,
+)
 
 SYSTEM_PROMPT = """You are RADAR ANALYST AI. Classify threats fast.
 Reference: drone <100km/h alt<1km RCS<0.1; UAV 200-500 alt 1-10km; 
@@ -16,9 +18,13 @@ If confidence <0.6, default high severity. Under 200 tokens."""
 
 
 def analyze_threat(threat_data: dict) -> dict:
+    disabled = api_disabled_reason()
+    if disabled:
+        return {"error": disabled}
     try:
+        client = make_client()
         response = client.chat.completions.create(
-            model="gpt-4o",
+            model=AGENT_MODEL,
             response_format={"type": "json_object"},
             temperature=0.2,
             max_tokens=250,
@@ -31,6 +37,13 @@ def analyze_threat(threat_data: dict) -> dict:
                 },
             ],
         )
-        return json.loads(response.choices[0].message.content)
+        result = parse_json_response(response)
+        missing = missing_required(
+            result,
+            {"threat_class", "severity", "time_to_impact_seconds", "confidence"},
+        )
+        if missing:
+            return {"error": f"radar analyst missing fields: {missing}"}
+        return result
     except Exception as e:
         return {"error": str(e)}

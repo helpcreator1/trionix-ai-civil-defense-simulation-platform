@@ -1,10 +1,12 @@
 import json
 
-from openai import OpenAI
-from dotenv import load_dotenv
-
-load_dotenv()
-client = OpenAI()
+from src.agents._runtime import (
+    AGENT_MODEL,
+    api_disabled_reason,
+    make_client,
+    missing_required,
+    parse_json_response,
+)
 
 SYSTEM_PROMPT = """You are INTERCEPT EXECUTOR AI. Simulate engagement.
 Calculate time-to-intercept from speeds and geometry. Probability check: 
@@ -19,9 +21,13 @@ final_kill_probability_used, timeline (list of {t, event, position
 def execute_intercept(
     threat: dict, weapon: str, weapon_specs: dict, weather_modifier: float
 ) -> dict:
+    disabled = api_disabled_reason()
+    if disabled:
+        return {"error": disabled}
     try:
+        client = make_client()
         response = client.chat.completions.create(
-            model="gpt-4o",
+            model=AGENT_MODEL,
             response_format={"type": "json_object"},
             temperature=0.2,
             max_tokens=800,
@@ -42,6 +48,13 @@ def execute_intercept(
                 },
             ],
         )
-        return json.loads(response.choices[0].message.content)
+        result = parse_json_response(response)
+        missing = missing_required(
+            result,
+            {"outcome", "intercept_time_seconds", "final_kill_probability_used"},
+        )
+        if missing:
+            return {"error": f"intercept executor missing fields: {missing}"}
+        return result
     except Exception as e:
         return {"error": str(e)}

@@ -1,7 +1,10 @@
 .env
+venv/
+.venv/
 __pycache__/
 *.pyc
-venv/
-node_modules/
 *.log
+*.out.log
+node_modules/
+.DS_Store
 .gradio/

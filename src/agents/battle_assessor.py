@@ -1,10 +1,12 @@
 import json
 
-from openai import OpenAI
-from dotenv import load_dotenv
-
-load_dotenv()
-client = OpenAI()
+from src.agents._runtime import (
+    AGENT_MODEL,
+    api_disabled_reason,
+    make_client,
+    missing_required,
+    parse_json_response,
+)
 
 SYSTEM_PROMPT = """You are BATTLE ASSESSOR AI. After-action analysis.
 Calculate kill rate %, cost per kill, identify leakers, forecast 
@@ -19,9 +21,13 @@ recommended_posture}, inventory_warning (or null), commander_recommendation."""
 def assess_battle(
     engagements: list, history: dict, inventory: dict, total_spent: int
 ) -> dict:
+    disabled = api_disabled_reason()
+    if disabled:
+        return {"error": disabled}
     try:
+        client = make_client()
         response = client.chat.completions.create(
-            model="gpt-4o",
+            model=AGENT_MODEL,
             response_format={"type": "json_object"},
             temperature=0.2,
             max_tokens=800,
@@ -42,6 +48,10 @@ def assess_battle(
                 },
             ],
         )
-        return json.loads(response.choices[0].message.content)
+        result = parse_json_response(response)
+        missing = missing_required(result, {"summary", "tactical_assessment"})
+        if missing:
+            return {"error": f"battle assessor missing fields: {missing}"}
+        return result
     except Exception as e:
         return {"error": str(e)}

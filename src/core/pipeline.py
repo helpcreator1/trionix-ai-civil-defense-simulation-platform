@@ -39,7 +39,10 @@ import inspect
 import operator
 from typing import Annotated, Any, AsyncIterator, TypedDict
 
-from langgraph.constants import Send
+try:
+    from langgraph.types import Send
+except ImportError:  # older langgraph
+    from langgraph.constants import Send  # type: ignore[no-redef]
 from langgraph.graph import END, START, StateGraph
 
 from src.core.defense_systems import get_inventory, update_inventory
@@ -59,6 +62,7 @@ class DefenseState(TypedDict, total=False):
     engagement_plan: dict
     intercept_results: Annotated[list[dict], operator.add]
     final_report: dict
+    defer_intercept: bool
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +239,9 @@ def fan_out_to_radar(state: DefenseState):
 
 
 def fan_out_to_intercept(state: DefenseState):
-    """Route from tactical_commander: one Send to intercept_executor per assignment."""
+    """Route from tactical_commander: intercept fan-out, or hold if UI defers commits."""
+    if state.get("defer_intercept"):
+        return [Send("tactical_hold", {})]
     plan = state.get("engagement_plan", {}) or {}
     assignments = plan.get("assignments", []) or []
     weather = state.get("weather", {})
@@ -258,6 +264,11 @@ def fan_out_to_intercept(state: DefenseState):
     return sends
 
 
+async def tactical_hold_node(state: dict) -> dict:
+    """No intercept / assessor — attack phase stops after tactical plan for manual commit."""
+    return {}
+
+
 async def battle_assessor_passthrough(state: dict) -> dict:
     """No-op landing node when there are no assignments to fan out to."""
     return {}
@@ -269,6 +280,8 @@ async def battle_assessor_passthrough(state: dict) -> dict:
 
 
 _compiled_graph = None
+_GRAPH_BUILD_ID = 2  # bump when LangGraph topology changes
+_compiled_graph_build_id: int | None = None
 
 
 def _build_graph():
@@ -280,6 +293,7 @@ def _build_graph():
     graph.add_node("intercept_executor", intercept_executor_node)
     graph.add_node("battle_assessor", battle_assessor_node)
     graph.add_node("battle_assessor_passthrough", battle_assessor_passthrough)
+    graph.add_node("tactical_hold", tactical_hold_node)
 
     # START fans out to radar_analyst (one Send per threat) AND to weather_intel.
     graph.add_conditional_edges(START, fan_out_to_radar, ["radar_analyst"])
@@ -296,22 +310,24 @@ def _build_graph():
     graph.add_conditional_edges(
         "tactical_commander",
         fan_out_to_intercept,
-        ["intercept_executor", "battle_assessor_passthrough"],
+        ["intercept_executor", "battle_assessor_passthrough", "tactical_hold"],
     )
 
     # All intercept results flow into battle_assessor.
     graph.add_edge("intercept_executor", "battle_assessor")
     graph.add_edge("battle_assessor_passthrough", "battle_assessor")
+    graph.add_edge("tactical_hold", END)
     graph.add_edge("battle_assessor", END)
 
     return graph.compile()
 
 
 def get_graph():
-    """Return the compiled LangGraph (built once, cached)."""
-    global _compiled_graph
-    if _compiled_graph is None:
+    """Return the compiled LangGraph (built once per topology version)."""
+    global _compiled_graph, _compiled_graph_build_id
+    if _compiled_graph is None or _compiled_graph_build_id != _GRAPH_BUILD_ID:
         _compiled_graph = _build_graph()
+        _compiled_graph_build_id = _GRAPH_BUILD_ID
     return _compiled_graph
 
 
@@ -327,21 +343,61 @@ async def run_defense_pipeline(threats: list[dict]) -> dict:
     intercept_results, weather, inventory, and final_report.
     """
     graph = get_graph()
-    initial: DefenseState = {"threats": list(threats)}
+    initial: DefenseState = {"threats": list(threats), "defer_intercept": False}
     final_state = await graph.ainvoke(initial)
     return dict(final_state)
 
 
 async def stream_defense_pipeline(
     threats: list[dict],
+    *,
+    defer_intercept: bool = False,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Stream pipeline updates for live UIs.
+
+    When ``defer_intercept`` is True, the graph stops after ``tactical_commander``
+    so the operator can review the plan before commits (see ``stream_intercept_and_assess``).
 
     Yields ``(node_name, partial_update)`` tuples as each node completes.
     """
     graph = get_graph()
-    initial: DefenseState = {"threats": list(threats)}
+    initial: DefenseState = {"threats": list(threats), "defer_intercept": defer_intercept}
     async for chunk in graph.astream(initial, stream_mode="updates"):
         # chunk is {node_name: partial_update_dict}
         for node_name, partial in chunk.items():
             yield node_name, partial or {}
+
+
+async def stream_intercept_and_assess(
+    threats: list[dict],
+    engagement_plan: dict,
+    weather: dict,
+) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    """Execute stored engagement assignments + battle assessment (manual-commit phase)."""
+    threats_by_id = {t.get("id"): t for t in threats}
+    assignments = (engagement_plan or {}).get("assignments") or []
+    all_results: list[dict] = []
+
+    if not assignments:
+        partial_ba = await battle_assessor_node({
+            "threats": list(threats),
+            "intercept_results": [],
+        })
+        yield ("battle_assessor", partial_ba)
+        return
+
+    for a in assignments:
+        partial_ie = await intercept_executor_node({
+            "assignment": a,
+            "weather": weather,
+            "threat": threats_by_id.get(a.get("threat_id"), {}),
+        })
+        chunk = partial_ie.get("intercept_results", [])
+        all_results.extend(chunk)
+        yield ("intercept_executor", {"intercept_results": chunk})
+
+    partial_ba = await battle_assessor_node({
+        "threats": list(threats),
+        "intercept_results": all_results,
+    })
+    yield ("battle_assessor", partial_ba)

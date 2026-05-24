@@ -1,10 +1,12 @@
 import json
 
-from openai import OpenAI
-from dotenv import load_dotenv
-
-load_dotenv()
-client = OpenAI()
+from src.agents._runtime import (
+    AGENT_MODEL,
+    api_disabled_reason,
+    make_client,
+    missing_required,
+    parse_json_response,
+)
 
 SYSTEM_PROMPT = """You are TACTICAL COMMANDER AI. Match threats to weapons.
 Prioritize by severity × (1/time_to_impact). Match weapon range.
@@ -18,9 +20,13 @@ reasoning}), total_estimated_cost, weapons_remaining_after, tactical_notes."""
 
 
 def plan_engagement(analyses: list, weather: dict, inventory: dict) -> dict:
+    disabled = api_disabled_reason()
+    if disabled:
+        return {"error": disabled}
     try:
+        client = make_client()
         response = client.chat.completions.create(
-            model="gpt-4o",
+            model=AGENT_MODEL,
             response_format={"type": "json_object"},
             temperature=0.2,
             max_tokens=900,
@@ -40,6 +46,12 @@ def plan_engagement(analyses: list, weather: dict, inventory: dict) -> dict:
                 },
             ],
         )
-        return json.loads(response.choices[0].message.content)
+        result = parse_json_response(response)
+        missing = missing_required(result, {"engagement_plan"})
+        if missing:
+            return {"error": f"tactical commander missing fields: {missing}"}
+        if not isinstance(result.get("engagement_plan"), list) or not result["engagement_plan"]:
+            return {"error": "tactical commander returned no engagements"}
+        return result
     except Exception as e:
         return {"error": str(e)}

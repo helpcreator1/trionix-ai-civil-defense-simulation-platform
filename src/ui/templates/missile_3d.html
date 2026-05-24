@@ -103,7 +103,7 @@
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x000005);
-    scene.fog = new THREE.FogExp2(0x000010, 0.0015);
+    scene.fog = new THREE.FogExp2(0x000010, 0.0009);
 
     const camera = new THREE.PerspectiveCamera(60, W() / H(), 0.1, 5000);
     camera.position.set(0, 80, 180);
@@ -114,6 +114,7 @@
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     document.body.appendChild(renderer.domElement);
 
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -122,6 +123,9 @@
     controls.minDistance = 60;
     controls.maxDistance = 1200;
     controls.maxPolarAngle = Math.PI * 0.49;
+
+    /** Globe group (textured Earth + atmosphere); rotated so South Asia faces the tactical grid. */
+    let earthGroup = null;
     // Default look-target = Pakistan center (lat 33.0, lng 71.0) projected.
     controls.target.set((71.0 - 70.0) * 30, 1, -(33.0 - 30.5) * 30);
 
@@ -181,36 +185,97 @@
     }
 
     // ---------------------------------------------------------------------
-    // Curved Earth section (subtle blue sphere segment beneath the action)
+    // Textured Earth (NASA-style equirectangular via three.js examples) +
+    // atmosphere shell + optional cloud layer
     // ---------------------------------------------------------------------
     {
-      // a giant low-curvature sphere providing the "Earth" backdrop
       const earthR = 800;
-      const earthGeom = new THREE.SphereGeometry(earthR, 64, 32);
-      const earthMat = new THREE.MeshPhongMaterial({
-        color: 0x1a3a5c, emissive: 0x0a1f3a, shininess: 4,
-        transparent: true, opacity: 0.95, side: THREE.FrontSide,
+      const TEX_BASE =
+        'https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/examples/textures/planets/';
+      const texEarth = TEX_BASE + 'earth_atmos_2048.jpg';
+      const texClouds = TEX_BASE + 'earth_clouds_1024.png';
+
+      earthGroup = new THREE.Group();
+      earthGroup.position.set(0, -earthR + 8, 0);
+      // Frame South Asia / MENA toward the Pakistan-centered tactical grid + camera
+      earthGroup.rotation.set(0.18, 2.05, 0);
+
+      const earthGeom = new THREE.SphereGeometry(earthR, 96, 64);
+      const earthMat = new THREE.MeshStandardMaterial({
+        color: 0x3a5a78,
+        roughness: 0.92,
+        metalness: 0.04,
+        emissive: 0x050a14,
+        emissiveIntensity: 0.25,
+        transparent: true,
+        opacity: 1,
+        side: THREE.FrontSide,
       });
       const earth = new THREE.Mesh(earthGeom, earthMat);
-      earth.position.y = -earthR + 8; // most of it below the action plane
-      scene.add(earth);
+      earthGroup.add(earth);
 
-      // Atmospheric glow (BackSide additive)
-      const glowGeom = new THREE.SphereGeometry(earthR * 1.025, 64, 32);
+      const glowGeom = new THREE.SphereGeometry(earthR * 1.018, 96, 64);
       const glowMat = new THREE.MeshBasicMaterial({
-        color: 0x4477aa, transparent: true, opacity: 0.25,
-        side: THREE.BackSide, blending: THREE.AdditiveBlending,
+        color: 0x6ab4ff,
+        transparent: true,
+        opacity: 0.14,
+        side: THREE.BackSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
       });
-      const glow = new THREE.Mesh(glowGeom, glowMat);
-      glow.position.y = -earthR + 8;
-      scene.add(glow);
+      earthGroup.add(new THREE.Mesh(glowGeom, glowMat));
+
+      const cloudGeom = new THREE.SphereGeometry(earthR * 1.012, 96, 64);
+      const cloudMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const cloudMesh = new THREE.Mesh(cloudGeom, cloudMat);
+      earthGroup.add(cloudMesh);
+
+      scene.add(earthGroup);
+
+      const texLoader = new THREE.TextureLoader();
+      texLoader.setCrossOrigin('anonymous');
+      texLoader.load(
+        texEarth,
+        (map) => {
+          map.colorSpace = THREE.SRGBColorSpace;
+          map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+          earthMat.map = map;
+          earthMat.color.setHex(0xffffff);
+          earthMat.emissiveIntensity = 0.06;
+          earthMat.needsUpdate = true;
+        },
+        undefined,
+        () => {
+          console.warn('[AEGIS-3D] Earth texture failed; using procedural fallback');
+          earthMat.color.setHex(0x1a3a5c);
+          earthMat.emissive.setHex(0x0a1f3a);
+        },
+      );
+      texLoader.load(
+        texClouds,
+        (cmap) => {
+          cmap.colorSpace = THREE.SRGBColorSpace;
+          cloudMat.map = cmap;
+          cloudMat.opacity = 0.42;
+          cloudMat.needsUpdate = true;
+        },
+        undefined,
+        () => {
+          cloudMesh.visible = false;
+        },
+      );
     }
 
     // ---------------------------------------------------------------------
     // Lat/lng grid (every 5°, fine green)
     // ---------------------------------------------------------------------
     {
-      const gridMat = new THREE.LineBasicMaterial({ color: 0x144d2a, transparent: true, opacity: 0.4 });
+      const gridMat = new THREE.LineBasicMaterial({ color: 0x1a5c38, transparent: true, opacity: 0.22 });
       const lines = [];
       for (let lat = -10; lat <= 70; lat += 5) {
         const segs = [];
@@ -724,6 +789,9 @@
 
       // Drive camera tweens (Tween.js loaded from CDN; guard if it failed).
       if (typeof TWEEN !== 'undefined') TWEEN.update(now);
+
+      // Very slow Earth rotation (readable continents, still feels alive)
+      if (earthGroup) earthGroup.rotation.y += dt * 0.012;
 
       // --- timecode ---
       const elapsed = Math.floor((now - sessionStart) / 1000);
