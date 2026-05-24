@@ -1,7 +1,7 @@
-gradio>=4.44
-langgraph>=0.2.50
-langchain-core>=0.3
-langchain-openai>=0.2
-openai>=1.50
-folium>=0.17
-python-dotenv>=1.0
+gradio
+openai
+python-dotenv
+folium
+langgraph
+langchain-core
+langchain-openai
